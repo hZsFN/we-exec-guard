@@ -217,6 +217,14 @@ impl GuardUiBackend for GuardEngine {
         GuardEngine::is_se_debug_enabled(self)
     }
 
+    fn is_backup_privilege_enabled(&self) -> bool {
+        GuardEngine::is_backup_privilege_enabled(self)
+    }
+
+    fn is_hollowing_guard_active(&self) -> bool {
+        GuardEngine::is_hollowing_guard_active(self)
+    }
+
     fn is_autostart_enabled(&self) -> Result<bool, String> {
         scheduler::is_autostart_enabled()
     }
@@ -260,6 +268,18 @@ impl GuardUiBackend for GuardEngine {
 
     fn set_include_dlls(&self, include_dlls: bool) -> Result<(), String> {
         self.update_preferences(Some(include_dlls), None, None, None, None)
+    }
+
+    fn set_deny_read_on_executables(&self, enabled: bool) -> Result<(), String> {
+        GuardEngine::set_deny_read_on_executables(self, enabled)
+    }
+
+    fn set_hash_chase_enabled(&self, enabled: bool) -> Result<(), String> {
+        GuardEngine::set_hash_chase_enabled(self, enabled)
+    }
+
+    fn set_hollowing_guard_enabled(&self, enabled: bool) -> Result<(), String> {
+        GuardEngine::set_hollowing_guard_enabled(self, enabled)
     }
 
     fn set_autostart(&self, enabled: bool) -> Result<(), String> {
@@ -336,7 +356,10 @@ fn attach_parent_console_if_present() {
 }
 
 fn print_help() {
-    println!("Wallpaper Engine 可执行文件探测 (we-exec-guard)");
+    println!(
+        "Wallpaper Engine 可执行文件探测 v{} (we-exec-guard)",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("用法:");
     println!("  we-exec-guard.exe                   打开原生 Win32 主界面并驻留系统托盘");
     println!("  we-exec-guard.exe --minimized       托盘静默后台启动（供计划任务自启使用）");
@@ -392,7 +415,7 @@ fn run_cli_scan(extra_dirs: &[PathBuf], include_dlls: bool) -> ExitCode {
 }
 
 fn run_smoke_test() -> ExitCode {
-    println!("=== WEExecGuard Smoke Test ===");
+    println!("=== WEExecGuard v{} Smoke Test ===", env!("CARGO_PKG_VERSION"));
     let base = std::env::temp_dir().join(format!("we_guard_smoke_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let result = (|| -> Result<(), String> {
@@ -424,6 +447,24 @@ fn run_smoke_test() -> ExitCode {
 
         let engine = GuardEngine::with_storage(storage);
         engine.update_preferences(Some(true), Some(false), Some(false), Some(false), Some(true))?;
+        engine.set_deny_read_on_executables(false)?;
+        engine.set_deny_read_on_executables(true)?;
+        engine.set_hash_chase_enabled(false)?;
+        engine.set_hash_chase_enabled(true)?;
+        engine.set_hollowing_guard_enabled(false)?;
+        engine.set_hollowing_guard_enabled(true)?;
+        let cfg_v11 = engine.get_config();
+        if !cfg_v11.deny_read_on_executables
+            || !cfg_v11.hash_chase_enabled
+            || !cfg_v11.hollowing_guard_enabled
+        {
+            return Err("v1.1.0 防护开关配置读写未生效".to_string());
+        }
+        println!(
+            "[OK] v1.1.0 加固配置接口校验通过 (SeBackup: {}, 内存防护活跃: {})",
+            engine.is_backup_privilege_enabled(),
+            engine.is_hollowing_guard_active()
+        );
         engine.add_watched_dir(&watched)?;
         let items = engine.scan_all();
         if items.len() != 1 || items[0].file_name != "preview.jpg" {

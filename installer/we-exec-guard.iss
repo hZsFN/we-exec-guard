@@ -3,7 +3,7 @@
 
 #define MyAppName "Wallpaper Engine 可执行文件探测"
 #define MyAppShortName "WE-Exec-Guard"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "hZsFN"
 #define MyAppURL "https://github.com/hZsFN/we-exec-guard"
 #define MyAppExeName "we-exec-guard.exe"

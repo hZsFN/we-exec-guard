@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, HMODULE, LUID,
-    NTSTATUS, UNICODE_STRING, WIN32_ERROR,
+    NTSTATUS, STILL_ACTIVE, UNICODE_STRING, WIN32_ERROR,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
@@ -24,22 +24,39 @@ use windows::Win32::System::Diagnostics::Etw::{
     PROCESSTRACE_HANDLE, ProcessTrace, PROPERTY_DATA_DESCRIPTOR, StartTraceW,
     TRACE_LEVEL_INFORMATION, TdhGetProperty, WNODE_FLAG_TRACED_GUID,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_BASIC_INFORMATION,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
-    QueryFullProcessImageNameW, TerminateProcess,
-};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
+    RegisterEventSourceW, ReportEventW,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualQueryEx,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_BASIC_INFORMATION, PROCESS_CREATE_THREAD, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
 
 use crate::config::{
-    AppConfig, BlockLogEntry, GuardEvent, WhitelistEntry, is_path_under_dir,
+    AppConfig, BlockAction, BlockLogEntry, GuardEvent, WhitelistEntry, is_path_under_dir,
     normalize_path_display, normalize_path_key,
 };
-use crate::scanner::{compute_sha256, is_pe_magic};
+use crate::scanner::{
+    compute_pe_fingerprint, compute_pe_section_hash, compute_sha256, is_pe_magic,
+    read_pe_header_key,
+};
+
+/// NTSTATUS `STATUS_ACCESS_DENIED` exit code used for non-silent guarded process termination (F-04).
+pub const BLOCKED_EXIT_CODE: u32 = 0xC000_0022;
+
+const EVENT_SOURCE_NAME: &str = "WEExecGuard";
 
 /// ETW session name used by `WEExecGuard`.
 pub const ETW_SESSION_NAME: &str = "WEExecGuard_KernelProcess_Session";
@@ -52,8 +69,19 @@ const KERNEL_PROCESS_PROVIDER_GUID: GUID = GUID::from_values(
     [0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16],
 );
 
+/// `Microsoft-Windows-Kernel-Audit-API-Calls` provider GUID: `{E02A841C-75A3-4FA7-AFC8-AE09CF9B7F23}`.
+const KERNEL_AUDIT_API_CALLS_PROVIDER_GUID: GUID = GUID::from_values(
+    0xE02A_841C,
+    0x75A3,
+    0x4FA7,
+    [0xAF, 0xC8, 0xAE, 0x09, 0xCF, 0x9B, 0x7F, 0x23],
+);
+
 const WINEVENT_KEYWORD_PROCESS: u64 = 0x10;
 const KERNEL_PROCESS_START_EVENT_ID: u16 = 1;
+const AUDIT_EVENT_OPEN_PROCESS: u16 = 5;
+const AUDIT_EVENT_OPEN_THREAD: u16 = 6;
+const THREAD_SET_CONTEXT_MASK: u32 = 0x0010;
 const INVALID_PROCESSTRACE_VALUE: u64 = u64::MAX;
 const ERROR_WMI_INSTANCE_NOT_FOUND_CODE: u32 = 4201;
 
@@ -89,6 +117,32 @@ const PROXY_HOST_EXES: &[&str] = &[
     "cacls.exe",
     "xcacls.exe",
     "subinacl.exe",
+    "xcopy.exe",
+    "robocopy.exe",
+];
+
+const COPY_TOOL_EXES: &[&str] = &["xcopy.exe", "robocopy.exe"];
+
+const COPY_EXFIL_COMMANDS: &[&str] = &[
+    "copy-item",
+    "cpi",
+    "move-item",
+    "mi",
+    "copy",
+    "xcopy",
+    "robocopy",
+];
+
+const COPY_EXFIL_APIS: &[&str] = &[
+    "io.file]::copy",
+    "file]::copy",
+    "io.file]::readallbytes",
+    "file]::readallbytes",
+    "io.file]::openread",
+    "file]::openread",
+    "io.file]::move",
+    "file]::move",
+    "readallbytes",
 ];
 
 const ACL_TOOL_EXES: &[&str] = &[
@@ -243,7 +297,13 @@ pub enum BlockReason {
     ProcessImageInWatchedDir,
     ProxyHostTargetingWatchedFile { target: String },
     AclTamperCommand { target: String },
+    CopyExfilCommand { target: String },
     WhitelistTampered { target: String, expected_sha256: String, actual_sha256: String },
+    EscapedCopy {
+        original_path: String,
+        match_kind: String,
+        matched_hash: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -256,11 +316,192 @@ pub struct ProcessBlockDecision {
     pub reason: BlockReason,
 }
 
+/// Fingerprint of a non-whitelisted executable/script inside a monitored directory used to chase
+/// escaped copies (exact SHA-256 or PE header + `.text` section hash) and match hollowed images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedFileSig {
+    pub path_key: String,
+    pub original_path: String,
+    pub file_size: u64,
+    pub sha256: String,
+    pub time_date_stamp: Option<u32>,
+    pub size_of_image: Option<u32>,
+    pub entry_point_rva: Option<u32>,
+    pub section_hash: Option<String>,
+}
+
+impl TrackedFileSig {
+    pub fn pe_header_key(&self) -> Option<(u32, u32, u32)> {
+        Some((
+            self.time_date_stamp?,
+            self.size_of_image?,
+            self.entry_point_rva?,
+        ))
+    }
+}
+
+/// Indexed collection of tracked non-whitelisted file fingerprints.
+#[derive(Debug, Clone, Default)]
+pub struct TrackedFingerprints {
+    pub by_path: HashMap<String, TrackedFileSig>,
+    pub sizes: HashSet<u64>,
+    pub by_sha256: HashMap<String, TrackedFileSig>,
+    pub by_pe_header: HashMap<(u32, u32, u32), Vec<TrackedFileSig>>,
+}
+
+impl TrackedFingerprints {
+    pub fn is_empty(&self) -> bool {
+        self.by_path.is_empty()
+    }
+
+    pub fn upsert(&mut self, mut sig: TrackedFileSig) {
+        if sig.path_key.is_empty() {
+            sig.path_key = normalize_path_key(&sig.original_path);
+        }
+        if sig.path_key.is_empty() {
+            return;
+        }
+        sig.sha256 = sig.sha256.to_ascii_lowercase();
+        sig.section_hash = sig.section_hash.map(|s| s.to_ascii_lowercase());
+        self.by_path.insert(sig.path_key.clone(), sig);
+        self.rebuild_indexes();
+    }
+
+    pub fn remove_path(&mut self, path: &Path) -> bool {
+        let key = normalize_path_key(path);
+        if self.by_path.remove(&key).is_some() {
+            self.rebuild_indexes();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_all<I: IntoIterator<Item = TrackedFileSig>>(&mut self, items: I) {
+        self.by_path.clear();
+        for mut sig in items {
+            if sig.path_key.is_empty() {
+                sig.path_key = normalize_path_key(&sig.original_path);
+            }
+            if sig.path_key.is_empty() {
+                continue;
+            }
+            sig.sha256 = sig.sha256.to_ascii_lowercase();
+            sig.section_hash = sig.section_hash.map(|s| s.to_ascii_lowercase());
+            self.by_path.insert(sig.path_key.clone(), sig);
+        }
+        self.rebuild_indexes();
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.sizes.clear();
+        self.by_sha256.clear();
+        self.by_pe_header.clear();
+        for sig in self.by_path.values() {
+            if sig.file_size > 0 {
+                self.sizes.insert(sig.file_size);
+            }
+            if !sig.sha256.is_empty() {
+                self.by_sha256.insert(sig.sha256.clone(), sig.clone());
+            }
+            if let Some(hk) = sig.pe_header_key()
+                && sig
+                    .section_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.is_empty())
+            {
+                self.by_pe_header.entry(hk).or_default().push(sig.clone());
+            }
+        }
+    }
+
+    pub fn match_sha256(&self, sha256: &str) -> Option<&TrackedFileSig> {
+        let key = sha256.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            None
+        } else {
+            self.by_sha256.get(&key)
+        }
+    }
+
+    pub fn match_pe_section(
+        &self,
+        header_key: (u32, u32, u32),
+        section_hash: &str,
+    ) -> Option<&TrackedFileSig> {
+        let sec_low = section_hash.trim().to_ascii_lowercase();
+        if sec_low.is_empty() {
+            return None;
+        }
+        self.by_pe_header
+            .get(&header_key)?
+            .iter()
+            .find(|sig| sig.section_hash.as_deref() == Some(sec_low.as_str()))
+    }
+}
+
+pub type SharedFingerprints = Arc<RwLock<TrackedFingerprints>>;
+
+/// Creates an empty thread-safe fingerprint store.
+pub fn new_shared_fingerprints() -> SharedFingerprints {
+    Arc::new(RwLock::new(TrackedFingerprints::default()))
+}
+
+/// Computes a `TrackedFileSig` (size, SHA-256, and PE header + executable section hash if PE)
+/// using `open_file_for_read` so `SeBackupPrivilege` bypasses `Deny FILE_READ_DATA` when elevated.
+pub fn build_sig_for_file(path: &Path) -> Option<TrackedFileSig> {
+    let disp = normalize_path_display(path);
+    let path_key = normalize_path_key(&disp);
+    if path_key.is_empty() {
+        return None;
+    }
+    if let Some(pe) = compute_pe_fingerprint(path) {
+        return Some(TrackedFileSig {
+            path_key,
+            original_path: disp,
+            file_size: pe.file_size,
+            sha256: pe.sha256.to_ascii_lowercase(),
+            time_date_stamp: Some(pe.time_date_stamp),
+            size_of_image: Some(pe.size_of_image),
+            entry_point_rva: Some(pe.entry_point_rva),
+            section_hash: Some(pe.section_hash.to_ascii_lowercase()),
+        });
+    }
+    let file = crate::scanner::open_file_for_read(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
+    drop(file);
+    let sha256 = compute_sha256(path).ok()?.to_ascii_lowercase();
+    Some(TrackedFileSig {
+        path_key,
+        original_path: disp,
+        file_size,
+        sha256,
+        time_date_stamp: None,
+        size_of_image: None,
+        entry_point_rva: None,
+        section_hash: None,
+    })
+}
+
+/// Finding emitted by Process Hollowing inspection (`PEB.ImageBaseAddress` mapped as `MEM_PRIVATE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HollowingFinding {
+    pub pid: u32,
+    pub process_name: String,
+    pub image_path: String,
+    pub image_base: usize,
+    pub matched_original_path: Option<String>,
+    pub pe_header_key: Option<(u32, u32, u32)>,
+    pub allocation_protect: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct GuardPolicy {
     pub watched_dirs: Vec<String>,
     pub whitelist: Vec<WhitelistEntry>,
     pub enabled: bool,
+    pub hash_chase_enabled: bool,
+    pub hollowing_guard_enabled: bool,
 }
 
 impl GuardPolicy {
@@ -280,15 +521,90 @@ impl GuardPolicy {
             watched_dirs: expanded,
             whitelist: config.whitelist.clone(),
             enabled: config.realtime_protection && config.etw_enabled,
+            hash_chase_enabled: config.hash_chase_enabled,
+            hollowing_guard_enabled: config.hollowing_guard_enabled,
         }
     }
 }
 
 pub type EventCallback = Arc<dyn Fn(GuardEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct HollowTask {
+    due: Instant,
+    pid: u32,
+}
+
+impl Ord for HollowTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order for min-heap by earliest deadline.
+        other.due.cmp(&self.due).then_with(|| self.pid.cmp(&other.pid))
+    }
+}
+
+impl PartialOrd for HollowTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct HollowQueueInner {
+    stopped: bool,
+    heap: std::collections::BinaryHeap<HollowTask>,
+}
+
+struct HollowQueue {
+    inner: Mutex<HollowQueueInner>,
+    cv: std::sync::Condvar,
+}
+
+impl HollowQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HollowQueueInner::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn schedule_delays_ms(&self, pid: u32, delays_ms: &[u64]) {
+        if pid == 0 || pid == 4 || pid == std::process::id() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if guard.stopped {
+            return;
+        }
+        let now = Instant::now();
+        for &ms in delays_ms {
+            if guard.heap.len() >= 1024 {
+                break;
+            }
+            guard.heap.push(HollowTask {
+                due: now + Duration::from_millis(ms),
+                pid,
+            });
+        }
+        self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.stopped = true;
+            guard.heap.clear();
+            self.cv.notify_all();
+        }
+    }
+}
+
 struct EtwSharedState {
     policy: RwLock<GuardPolicy>,
+    fingerprints: SharedFingerprints,
     recent_blocked: Mutex<HashMap<(u32, String), Instant>>,
+    audit_provider_active: AtomicBool,
+    hollow_queue: HollowQueue,
     callback: EventCallback,
 }
 
@@ -308,7 +624,8 @@ impl EtwSharedState {
     }
 }
 
-/// Manages a real-time ETW `Microsoft-Windows-Kernel-Process` trace session and consumer thread.
+/// Manages a real-time ETW trace session (`Microsoft-Windows-Kernel-Process` and optional
+/// `Microsoft-Windows-Kernel-Audit-API-Calls`) plus bounded Process Hollowing re-check queue.
 pub struct EtwGuard {
     stop_flag: Arc<AtomicBool>,
     session_handle: Arc<AtomicU64>,
@@ -316,19 +633,33 @@ pub struct EtwGuard {
     shared: Arc<EtwSharedState>,
     trace_thread: Option<JoinHandle<()>>,
     flush_thread: Option<JoinHandle<()>>,
+    hollow_thread: Option<JoinHandle<()>>,
 }
 
 impl EtwGuard {
-    /// Starts a real-time ETW session listening to `Microsoft-Windows-Kernel-Process` `ProcessStart`
-    /// events. Any stale session with the same name is stopped first.
+    /// Starts a real-time ETW session with an empty isolated fingerprint store.
     pub fn start(policy: GuardPolicy, callback: EventCallback) -> Result<Self, String> {
+        Self::start_with_fingerprints(policy, new_shared_fingerprints(), callback)
+    }
+
+    /// Starts a real-time ETW session listening to `Microsoft-Windows-Kernel-Process` `ProcessStart`
+    /// and (best-effort) `Microsoft-Windows-Kernel-Audit-API-Calls`, sharing `fingerprints` with
+    /// `GuardEngine`. Any stale session with the same name is stopped first.
+    pub fn start_with_fingerprints(
+        policy: GuardPolicy,
+        fingerprints: SharedFingerprints,
+        callback: EventCallback,
+    ) -> Result<Self, String> {
         let _ = try_enable_se_debug_privilege();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let session_handle = Arc::new(AtomicU64::new(0));
         let trace_handle = Arc::new(AtomicU64::new(INVALID_PROCESSTRACE_VALUE));
         let shared = Arc::new(EtwSharedState {
-            policy: RwLock::new(policy),
+            policy: RwLock::new(policy.clone()),
+            fingerprints,
             recent_blocked: Mutex::new(HashMap::new()),
+            audit_provider_active: AtomicBool::new(false),
+            hollow_queue: HollowQueue::new(),
             callback,
         });
 
@@ -359,6 +690,35 @@ impl EtwGuard {
                 "EnableTraceEx2(Kernel-Process) failed with Win32 error {}",
                 enable_err.0
             ));
+        }
+
+        // Best-effort enable Microsoft-Windows-Kernel-Audit-API-Calls (OpenProcess / OpenThread)
+        if policy.hollowing_guard_enabled {
+            let audit_err = unsafe {
+                EnableTraceEx2(
+                    windows::Win32::System::Diagnostics::Etw::CONTROLTRACE_HANDLE {
+                        Value: started_handle,
+                    },
+                    &KERNEL_AUDIT_API_CALLS_PROVIDER_GUID,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    0,
+                    0,
+                    0,
+                    None,
+                )
+            };
+            if audit_err == ERROR_SUCCESS {
+                shared.audit_provider_active.store(true, Ordering::SeqCst);
+            } else {
+                shared.audit_provider_active.store(false, Ordering::SeqCst);
+                (shared.callback)(GuardEvent::Warning {
+                    message: format!(
+                        "Kernel-Audit-API-Calls 提供程序启用失败 (code={})，已降级为 ProcessStart 错峰内存核查模式",
+                        audit_err.0
+                    ),
+                });
+            }
         }
 
         // Open consumer handle before spawning thread so errors surface synchronously.
@@ -413,6 +773,17 @@ impl EtwGuard {
             })
             .ok();
 
+        // Single bounded Condvar worker for staggered Process Hollowing re-checks (15/50/150/400ms
+        // on ProcessStart, 25/100ms on Kernel-Audit-API-Calls).
+        let shared_for_hollow = Arc::clone(&shared);
+        let stop_for_hollow = Arc::clone(&stop_flag);
+        let hollow_thread = thread::Builder::new()
+            .name("we-hollow-recheck".to_string())
+            .spawn(move || {
+                run_hollow_recheck_loop(&shared_for_hollow, &stop_for_hollow);
+            })
+            .ok();
+
         Ok(Self {
             stop_flag,
             session_handle,
@@ -420,6 +791,7 @@ impl EtwGuard {
             shared,
             trace_thread: Some(trace_thread),
             flush_thread,
+            hollow_thread,
         })
     }
 
@@ -429,10 +801,27 @@ impl EtwGuard {
         }
     }
 
+    /// Returns whether `Microsoft-Windows-Kernel-Audit-API-Calls` was successfully enabled.
+    pub fn is_audit_provider_active(&self) -> bool {
+        self.shared.audit_provider_active.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether Process Hollowing memory inspection is active in this ETW session.
+    pub fn is_hollowing_guard_active(&self) -> bool {
+        let policy_on = self
+            .shared
+            .policy
+            .read()
+            .map(|p| p.enabled && p.hollowing_guard_enabled)
+            .unwrap_or(false);
+        policy_on && (self.is_audit_provider_active() || self.hollow_thread.is_some())
+    }
+
     pub fn stop(&mut self) {
         if self.stop_flag.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.shared.hollow_queue.stop();
 
         let sh = self.session_handle.swap(0, Ordering::SeqCst);
         if sh != 0 {
@@ -450,6 +839,9 @@ impl EtwGuard {
             }
         }
 
+        if let Some(h) = self.hollow_thread.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.flush_thread.take() {
             let _ = h.join();
         }
@@ -613,14 +1005,16 @@ unsafe extern "system" fn etw_event_record_callback(event_record: *mut EVENT_REC
         if record.UserContext.is_null() {
             return;
         }
-        if record.EventHeader.ProviderId != KERNEL_PROCESS_PROVIDER_GUID {
-            return;
-        }
-        if record.EventHeader.EventDescriptor.Id != KERNEL_PROCESS_START_EVENT_ID {
-            return;
-        }
         let shared = unsafe { &*(record.UserContext as *const EtwSharedState) };
-        handle_kernel_process_start(record, shared);
+        let provider = record.EventHeader.ProviderId;
+        let event_id = record.EventHeader.EventDescriptor.Id;
+        if provider == KERNEL_PROCESS_PROVIDER_GUID && event_id == KERNEL_PROCESS_START_EVENT_ID {
+            handle_kernel_process_start(record, shared);
+        } else if provider == KERNEL_AUDIT_API_CALLS_PROVIDER_GUID
+            && (event_id == AUDIT_EVENT_OPEN_PROCESS || event_id == AUDIT_EVENT_OPEN_THREAD)
+        {
+            handle_kernel_audit_api_call(record, event_id, shared);
+        }
     }));
 }
 
@@ -689,18 +1083,124 @@ fn handle_kernel_process_start(record: &EVENT_RECORD, shared: &EtwSharedState) {
         Ok(g) => g.clone(),
         Err(_) => return,
     };
-    if !policy.enabled || policy.watched_dirs.is_empty() {
+    if !policy.enabled {
         return;
     }
 
-    inspect_and_maybe_terminate_pid(
-        child_pid,
-        etw_image.as_deref(),
-        &policy,
-        "ETW",
-        Some(shared),
-        &*shared.callback,
-    );
+    let fp_snapshot = if policy.hash_chase_enabled {
+        shared.fingerprints.read().ok().map(|g| g.clone())
+    } else {
+        None
+    };
+
+    if !policy.watched_dirs.is_empty() || fp_snapshot.as_ref().is_some_and(|fp| !fp.is_empty()) {
+        inspect_and_maybe_terminate_pid(
+            child_pid,
+            etw_image.as_deref(),
+            &policy,
+            fp_snapshot.as_ref(),
+            "ETW",
+            Some(shared),
+            &*shared.callback,
+        );
+    }
+
+    if policy.hollowing_guard_enabled {
+        // Staggered post-creation checks catch CREATE_SUSPENDED -> NtUnmapViewOfSection -> VirtualAllocEx
+        // injectors even when OpenProcess/OpenThread is never invoked.
+        shared
+            .hollow_queue
+            .schedule_delays_ms(child_pid, &[15, 50, 150, 400]);
+    }
+}
+
+fn handle_kernel_audit_api_call(record: &EVENT_RECORD, event_id: u16, shared: &EtwSharedState) {
+    let policy = match shared.policy.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return,
+    };
+    if !policy.enabled || !policy.hollowing_guard_enabled {
+        return;
+    }
+
+    if let Some(rc) = extract_u32_property(record, "ReturnCode")
+        && rc != 0
+    {
+        return;
+    }
+    let Some(target_pid) = extract_u32_property(record, "TargetProcessId") else {
+        return;
+    };
+    if target_pid == 0 || target_pid == 4 || target_pid == std::process::id() {
+        return;
+    }
+
+    if let Some(desired_access) = extract_u32_property(record, "DesiredAccess") {
+        let interesting = match event_id {
+            AUDIT_EVENT_OPEN_PROCESS => {
+                (desired_access
+                    & (PROCESS_VM_WRITE.0 | PROCESS_VM_OPERATION.0 | PROCESS_CREATE_THREAD.0))
+                    != 0
+            }
+            AUDIT_EVENT_OPEN_THREAD => (desired_access & THREAD_SET_CONTEXT_MASK) != 0,
+            _ => false,
+        };
+        if !interesting {
+            return;
+        }
+    }
+
+    let _ = inspect_and_maybe_terminate_hollowed_pid(target_pid, shared, "ETW-AuditAPI");
+    shared
+        .hollow_queue
+        .schedule_delays_ms(target_pid, &[25, 100]);
+}
+
+fn run_hollow_recheck_loop(shared: &EtwSharedState, stop_flag: &AtomicBool) {
+    loop {
+        let mut guard = match shared.hollow_queue.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard.stopped || stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(top) = guard.heap.peek().copied() else {
+            let Ok(next_guard) = shared.hollow_queue.cv.wait(guard) else {
+                return;
+            };
+            drop(next_guard);
+            continue;
+        };
+        let now = Instant::now();
+        if top.due > now {
+            let wait_dur = top.due.saturating_duration_since(now);
+            let Ok((next_guard, _)) = shared.hollow_queue.cv.wait_timeout(guard, wait_dur) else {
+                return;
+            };
+            drop(next_guard);
+            continue;
+        }
+        guard.heap.pop();
+        // Coalesce duplicate immediately-due tasks for the same PID.
+        while let Some(next_top) = guard.heap.peek().copied() {
+            if next_top.pid == top.pid && next_top.due <= now {
+                guard.heap.pop();
+            } else {
+                break;
+            }
+        }
+        drop(guard);
+
+        let policy_on = shared
+            .policy
+            .read()
+            .map(|p| p.enabled && p.hollowing_guard_enabled)
+            .unwrap_or(false);
+        if policy_on {
+            let _ = inspect_and_maybe_terminate_hollowed_pid(top.pid, shared, "ETW-HollowGuard");
+        }
+    }
 }
 
 /// Scans all currently running processes via Toolhelp snapshot and terminates any process
@@ -709,8 +1209,19 @@ pub fn scan_running_processes(
     policy: &GuardPolicy,
     callback: &EventCallback,
 ) -> Vec<BlockLogEntry> {
+    scan_running_processes_with_fingerprints(policy, None, callback)
+}
+
+/// Scans all currently running processes via Toolhelp snapshot, optionally also matching escaped
+/// copies against `fingerprints` when `policy.hash_chase_enabled` is enabled.
+pub fn scan_running_processes_with_fingerprints(
+    policy: &GuardPolicy,
+    fingerprints: Option<&TrackedFingerprints>,
+    callback: &EventCallback,
+) -> Vec<BlockLogEntry> {
     let mut blocked = Vec::new();
-    if !policy.enabled || policy.watched_dirs.is_empty() {
+    let fp_non_empty = policy.hash_chase_enabled && fingerprints.is_some_and(|fp| !fp.is_empty());
+    if !policy.enabled || (policy.watched_dirs.is_empty() && !fp_non_empty) {
         return blocked;
     }
 
@@ -732,9 +1243,15 @@ pub fn scan_running_processes(
     loop {
         let pid = entry.th32ProcessID;
         if pid != 0 && pid != 4 && pid != std::process::id() {
-            if let Some(log) =
-                inspect_and_maybe_terminate_pid(pid, None, policy, "Snapshot", None, &**callback)
-            {
+            if let Some(log) = inspect_and_maybe_terminate_pid(
+                pid,
+                None,
+                policy,
+                if fp_non_empty { fingerprints } else { None },
+                "Snapshot",
+                None,
+                &**callback,
+            ) {
                 blocked.push(log);
             }
         }
@@ -746,10 +1263,426 @@ pub fn scan_running_processes(
     blocked
 }
 
+/// Sweeps running processes for Process Hollowing (`PEB.ImageBaseAddress` mapped as `MEM_PRIVATE`)
+/// and terminates any detected hollowed process with `STATUS_ACCESS_DENIED` (`0xC0000022`).
+pub fn scan_running_hollowing(
+    policy: &GuardPolicy,
+    fingerprints: Option<&TrackedFingerprints>,
+    callback: &EventCallback,
+) -> Vec<BlockLogEntry> {
+    let mut blocked = Vec::new();
+    if !policy.enabled || !policy.hollowing_guard_enabled {
+        return blocked;
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let Ok(snap_handle) = snap else {
+        return blocked;
+    };
+    let _snap_guard = HandleGuard(snap_handle);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap_handle, &mut entry) }.is_err() {
+        return blocked;
+    }
+
+    let empty_fp = TrackedFingerprints::default();
+    let fp = fingerprints.unwrap_or(&empty_fp);
+    loop {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != 4 && pid != std::process::id() {
+            if let Some(finding) = inspect_process_hollowing(pid, fp) {
+                let target_disp = if finding.image_path.is_empty() {
+                    format!("PID:{}", pid)
+                } else {
+                    finding.image_path.clone()
+                };
+                let (_term_ok, term_note) = terminate_process_handle_access_denied(None, pid);
+                let orig_note = finding
+                    .matched_original_path
+                    .as_deref()
+                    .map(|p| format!(", 匹配追踪样本: {}", p))
+                    .unwrap_or_default();
+                let details = format!(
+                    "检测到进程镂空注入 (PID {}, 宿主页 ImageBase=0x{:X} 为 MEM_PRIVATE/Protect=0x{:X}{}){}",
+                    pid, finding.image_base, finding.allocation_protect, orig_note, term_note
+                );
+                log_windows_event(1003, true, &details);
+                let log_entry = BlockLogEntry::new(
+                    "Snapshot-HollowGuard",
+                    BlockAction::ProcessHollowingBlocked.label(),
+                    &target_disp,
+                    &finding.process_name,
+                    pid,
+                    "",
+                    details,
+                );
+                callback(GuardEvent::ProcessBlocked {
+                    entry: log_entry.clone(),
+                });
+                blocked.push(log_entry);
+            }
+        }
+        if unsafe { Process32NextW(snap_handle, &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    blocked
+}
+
+fn inspect_and_maybe_terminate_hollowed_pid(
+    pid: u32,
+    shared: &EtwSharedState,
+    source: &str,
+) -> Option<BlockLogEntry> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return None;
+    }
+    let fp = shared.fingerprints.read().ok()?;
+    let finding = inspect_process_hollowing(pid, &fp)?;
+    drop(fp);
+
+    let target_disp = if finding.image_path.is_empty() {
+        format!("PID:{}", pid)
+    } else {
+        finding.image_path.clone()
+    };
+    if !shared.record_if_not_recent(pid, &format!("hollow:{}", target_disp)) {
+        return None;
+    }
+
+    let (terminated, term_note) = terminate_process_handle_access_denied(None, pid);
+    let action = if terminated {
+        BlockAction::ProcessHollowingBlocked.label()
+    } else {
+        "内存注入拦截(进程已退出或受限)"
+    };
+    let orig_note = finding
+        .matched_original_path
+        .as_deref()
+        .map(|p| format!(", 匹配追踪样本: {}", p))
+        .unwrap_or_default();
+    let details = format!(
+        "检测到进程镂空注入 (PID {}, 宿主 {} ImageBase=0x{:X} 为 MEM_PRIVATE/Protect=0x{:X}{}){}",
+        pid,
+        finding.process_name,
+        finding.image_base,
+        finding.allocation_protect,
+        orig_note,
+        term_note
+    );
+    log_windows_event(1003, true, &details);
+
+    let log_entry = BlockLogEntry::new(
+        source,
+        action,
+        &target_disp,
+        &finding.process_name,
+        pid,
+        "",
+        details,
+    );
+    (shared.callback)(GuardEvent::ProcessBlocked {
+        entry: log_entry.clone(),
+    });
+    Some(log_entry)
+}
+
+/// Inspects a running process for Process Hollowing by reading `PEB.ImageBaseAddress` (both
+/// x64 `PEB+0x10` and WoW64 `PEB32+0x08`) and verifying `VirtualQueryEx`:
+/// if `State == MEM_COMMIT && Type == MEM_PRIVATE` (with an `MZ` header or executable protection)
+/// while the process remains `STILL_ACTIVE`, returns a `HollowingFinding` enriched with any
+/// matching tracked sample from `fingerprints`.
+pub fn inspect_process_hollowing(
+    pid: u32,
+    fingerprints: &TrackedFingerprints,
+) -> Option<HollowingFinding> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return None;
+    }
+    let h_proc = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+    }
+    .ok()?;
+    let _guard = HandleGuard(h_proc);
+
+    if !is_process_still_active(h_proc) {
+        return None;
+    }
+
+    let image_bases = query_peb_image_bases(h_proc);
+    if image_bases.is_empty() {
+        return None;
+    }
+
+    let image_path = query_process_image_path(h_proc).unwrap_or_default();
+    let resolved_path = if image_path.is_empty() {
+        String::new()
+    } else {
+        resolve_and_normalize_path(&image_path, None)
+    };
+    let process_name = if resolved_path.is_empty() {
+        format!("pid-{}", pid)
+    } else {
+        Path::new(&resolved_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved_path.clone())
+    };
+
+    for base in image_bases {
+        if base == 0 {
+            continue;
+        }
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let ret = unsafe {
+            VirtualQueryEx(
+                h_proc,
+                Some(base as *const c_void),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if ret == 0 || !is_process_still_active(h_proc) {
+            continue;
+        }
+
+        if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE {
+            let mut hdr_buf = [0u8; 4096];
+            let mut bytes_read = 0usize;
+            let read_ok = unsafe {
+                ReadProcessMemory(
+                    h_proc,
+                    base as *const c_void,
+                    hdr_buf.as_mut_ptr().cast(),
+                    hdr_buf.len(),
+                    Some(&mut bytes_read),
+                )
+            }
+            .is_ok();
+
+            let hdr_slice = if read_ok { &hdr_buf[..bytes_read] } else { &[] };
+            let pe_header_key = parse_pe_header_bytes(hdr_slice);
+            let has_mz = hdr_slice.len() >= 2 && hdr_slice[0] == b'M' && hdr_slice[1] == b'Z';
+            let is_exec = is_executable_page_protect(mbi.Protect.0);
+            if !has_mz && pe_header_key.is_none() && !is_exec {
+                continue;
+            }
+
+            let matched_original_path = pe_header_key.and_then(|hk| {
+                fingerprints
+                    .by_pe_header
+                    .get(&hk)
+                    .and_then(|list| list.first())
+                    .map(|sig| sig.original_path.clone())
+            });
+
+            return Some(HollowingFinding {
+                pid,
+                process_name,
+                image_path: resolved_path,
+                image_base: base,
+                matched_original_path,
+                pe_header_key,
+                allocation_protect: mbi.Protect.0,
+            });
+        }
+    }
+
+    None
+}
+
+fn is_process_still_active(h_proc: HANDLE) -> bool {
+    let mut exit_code = 0u32;
+    unsafe { GetExitCodeProcess(h_proc, &mut exit_code) }.is_ok()
+        && exit_code == STILL_ACTIVE.0 as u32
+}
+
+fn is_executable_page_protect(protect: u32) -> bool {
+    (protect
+        & (PAGE_EXECUTE.0
+            | PAGE_EXECUTE_READ.0
+            | PAGE_EXECUTE_READWRITE.0
+            | PAGE_EXECUTE_WRITECOPY.0))
+        != 0
+}
+
+fn query_peb_image_bases(handle: HANDLE) -> Vec<usize> {
+    let mut bases = Vec::with_capacity(2);
+    if let Some(nt_query) = get_nt_query_information_process() {
+        // 1. Check 32-bit WoW64 PEB.ImageBaseAddress (offset 0x08) if applicable.
+        let mut peb32_addr: usize = 0;
+        let mut ret_len = 0u32;
+        let status32 = unsafe {
+            nt_query(
+                handle,
+                PROCESS_WOW64_INFORMATION_CLASS,
+                (&raw mut peb32_addr).cast(),
+                std::mem::size_of::<usize>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status32.0 >= 0 && peb32_addr != 0 {
+            let mut base32: u32 = 0;
+            let mut bytes_read = 0usize;
+            if unsafe {
+                ReadProcessMemory(
+                    handle,
+                    (peb32_addr + 0x08) as *const c_void,
+                    (&raw mut base32).cast(),
+                    4,
+                    Some(&mut bytes_read),
+                )
+            }
+            .is_ok()
+                && base32 != 0
+            {
+                bases.push(base32 as usize);
+            }
+        }
+
+        // 2. Check native 64-bit PEB.ImageBaseAddress (offset 0x10).
+        let mut pbi = PROCESS_BASIC_INFORMATION::default();
+        let status64 = unsafe {
+            nt_query(
+                handle,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                (&raw mut pbi).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status64.0 >= 0 && !pbi.PebBaseAddress.is_null() {
+            let mut base64: usize = 0;
+            let mut bytes_read = 0usize;
+            if unsafe {
+                ReadProcessMemory(
+                    handle,
+                    ((pbi.PebBaseAddress as usize) + 0x10) as *const c_void,
+                    (&raw mut base64).cast(),
+                    std::mem::size_of::<usize>(),
+                    Some(&mut bytes_read),
+                )
+            }
+            .is_ok()
+                && base64 != 0
+                && !bases.contains(&base64)
+            {
+                bases.push(base64);
+            }
+        }
+    }
+    bases
+}
+
+/// Parses `(TimeDateStamp, SizeOfImage, AddressOfEntryPoint)` from an in-memory PE header buffer.
+pub fn parse_pe_header_bytes(buf: &[u8]) -> Option<(u32, u32, u32)> {
+    if buf.len() < 64 || buf[0] != b'M' || buf[1] != b'Z' {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+    if e_lfanew < 4 || e_lfanew.checked_add(24 + 60)? > buf.len() {
+        return None;
+    }
+    let pe_hdr = &buf[e_lfanew..e_lfanew + 24];
+    if &pe_hdr[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let time_date_stamp = u32::from_le_bytes([pe_hdr[8], pe_hdr[9], pe_hdr[10], pe_hdr[11]]);
+    let size_of_opt = u16::from_le_bytes([pe_hdr[20], pe_hdr[21]]) as usize;
+    if size_of_opt < 60 || e_lfanew.checked_add(24 + size_of_opt)? > buf.len() {
+        return None;
+    }
+    let opt = &buf[e_lfanew + 24..e_lfanew + 24 + 60];
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    if magic != 0x010B && magic != 0x020B {
+        return None;
+    }
+    let entry_point_rva = u32::from_le_bytes([opt[16], opt[17], opt[18], opt[19]]);
+    let size_of_image = u32::from_le_bytes([opt[56], opt[57], opt[58], opt[59]]);
+    Some((time_date_stamp, size_of_image, entry_point_rva))
+}
+
+/// Best-effort writes an entry to Windows Event Log under source `WEExecGuard`.
+/// Never panics and ignores errors cleanly when running non-elevated.
+pub fn log_windows_event(event_id: u32, is_error: bool, message: &str) {
+    let source_w: Vec<u16> = EVENT_SOURCE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_w: Vec<u16> = message
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_event_log = match unsafe { RegisterEventSourceW(PCWSTR::null(), PCWSTR(source_w.as_ptr())) } {
+        Ok(h) if !h.is_invalid() => h,
+        _ => return,
+    };
+    let evt_type: REPORT_EVENT_TYPE = if is_error {
+        EVENTLOG_ERROR_TYPE
+    } else {
+        EVENTLOG_WARNING_TYPE
+    };
+    let strings = [PCWSTR(msg_w.as_ptr())];
+    unsafe {
+        let _ = ReportEventW(
+            h_event_log,
+            evt_type,
+            0,
+            event_id,
+            None,
+            0,
+            Some(&strings),
+            None,
+        );
+        let _ = DeregisterEventSource(h_event_log);
+    }
+}
+
+fn terminate_process_handle_access_denied(h_proc: Option<HANDLE>, pid: u32) -> (bool, String) {
+    if let Some(h) = h_proc {
+        match unsafe { TerminateProcess(h, BLOCKED_EXIT_CODE) } {
+            Ok(()) => return (true, String::new()),
+            Err(e) => {
+                if let Ok(h_term) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+                    let ok = unsafe { TerminateProcess(h_term, BLOCKED_EXIT_CODE) }.is_ok();
+                    unsafe {
+                        let _ = CloseHandle(h_term);
+                    }
+                    if ok {
+                        return (true, String::new());
+                    }
+                    return (false, format!(" (TerminateProcess failed: {})", e));
+                }
+                return (false, format!(" (Process exited or Terminate denied: {})", e));
+            }
+        }
+    }
+
+    match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        Ok(h_term) => {
+            let res = unsafe { TerminateProcess(h_term, BLOCKED_EXIT_CODE) };
+            unsafe {
+                let _ = CloseHandle(h_term);
+            }
+            match res {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, format!(" (TerminateProcess failed: {})", e)),
+            }
+        }
+        Err(e) => (false, format!(" (Process exited or Terminate denied: {})", e)),
+    }
+}
+
 fn inspect_and_maybe_terminate_pid(
     pid: u32,
     fallback_image: Option<&str>,
     policy: &GuardPolicy,
+    fingerprints: Option<&TrackedFingerprints>,
     source: &str,
     shared: Option<&EtwSharedState>,
     callback: &(dyn Fn(GuardEvent) + Send + Sync),
@@ -765,6 +1698,8 @@ fn inspect_and_maybe_terminate_pid(
         .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
     }
     .ok();
+
+    let chase_active = policy.hash_chase_enabled && fingerprints.is_some_and(|fp| !fp.is_empty());
 
     let (image_raw, cmd_line, cwd) = if let Some(ref handle) = h_proc {
         let img = query_process_image_path(*handle)
@@ -784,6 +1719,8 @@ fn inspect_and_maybe_terminate_pid(
                 let cmd = query_process_command_line(*handle);
                 let cur_dir = query_process_current_directory(*handle);
                 (img, cmd, cur_dir)
+            } else if chase_active {
+                (img, None, None)
             } else {
                 unsafe {
                     let _ = CloseHandle(*handle);
@@ -808,7 +1745,7 @@ fn inspect_and_maybe_terminate_pid(
         return None;
     }
 
-    let decision = evaluate_process_decision(
+    let mut decision = evaluate_process_decision(
         pid,
         &image_raw,
         cmd_line.as_deref(),
@@ -816,6 +1753,19 @@ fn inspect_and_maybe_terminate_pid(
         &policy.watched_dirs,
         &policy.whitelist,
     );
+
+    if decision.is_none()
+        && chase_active
+        && let Some(fp) = fingerprints
+    {
+        decision = evaluate_escaped_copy_decision(
+            pid,
+            &image_raw,
+            cmd_line.as_deref(),
+            &policy.watched_dirs,
+            fp,
+        );
+    }
 
     let Some(decision) = decision else {
         if let Some(h) = h_proc {
@@ -837,29 +1787,8 @@ fn inspect_and_maybe_terminate_pid(
         }
     }
 
-    let mut terminated = false;
-    let mut term_note = String::new();
+    let (terminated, term_note) = terminate_process_handle_access_denied(h_proc, pid);
     if let Some(h) = h_proc {
-        match unsafe { TerminateProcess(h, 1) } {
-            Ok(()) => {
-                terminated = true;
-            }
-            Err(e) => {
-                // Retry opening strictly with PROCESS_TERMINATE in case original handle lacked it.
-                if let Ok(h_term) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
-                    if unsafe { TerminateProcess(h_term, 1) }.is_ok() {
-                        terminated = true;
-                    } else {
-                        term_note = format!(" (TerminateProcess failed: {})", e);
-                    }
-                    unsafe {
-                        let _ = CloseHandle(h_term);
-                    }
-                } else {
-                    term_note = format!(" (Process exited or Terminate denied: {})", e);
-                }
-            }
-        }
         unsafe {
             let _ = CloseHandle(h);
         }
@@ -876,6 +1805,12 @@ fn inspect_and_maybe_terminate_pid(
     } else {
         format!("{}{}", decision.details, term_note)
     };
+
+    let event_id = match &decision.reason {
+        BlockReason::EscapedCopy { .. } => 1002,
+        _ => 1001,
+    };
+    log_windows_event(event_id, true, &format!("[{}] {}", action, details));
 
     if let BlockReason::WhitelistTampered {
         ref target,
@@ -1348,6 +2283,144 @@ pub fn resolve_and_normalize_path(raw: &str, cwd: Option<&str>) -> String {
     strip_ntfs_ads_and_trailing_dots(&expanded)
 }
 
+/// Evaluates whether a process running OUTSIDE `watched_dirs` is an escaped copy of a tracked
+/// non-whitelisted executable/script (`sha256` exact match or PE header + `.text` section hash
+/// match defeating trailing-byte overlay tampering).
+pub fn evaluate_escaped_copy_decision(
+    pid: u32,
+    image_path: &str,
+    command_line: Option<&str>,
+    watched_dirs: &[String],
+    fingerprints: &TrackedFingerprints,
+) -> Option<ProcessBlockDecision> {
+    evaluate_escaped_copy_decision_with(
+        pid,
+        image_path,
+        command_line,
+        watched_dirs,
+        fingerprints,
+        &|p| {
+            crate::scanner::open_file_for_read(p)
+                .ok()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len())
+        },
+        &|p| compute_sha256(p).ok(),
+        &|p| read_pe_header_key(p),
+        &|p| compute_pe_section_hash(p),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_escaped_copy_decision_with<FMeta, FHash, FPeHdr, FPeSec>(
+    pid: u32,
+    image_path: &str,
+    command_line: Option<&str>,
+    watched_dirs: &[String],
+    fingerprints: &TrackedFingerprints,
+    meta_size_fn: &FMeta,
+    hash_fn: &FHash,
+    pe_header_fn: &FPeHdr,
+    pe_section_hash_fn: &FPeSec,
+) -> Option<ProcessBlockDecision>
+where
+    FMeta: Fn(&Path) -> Option<u64>,
+    FHash: Fn(&Path) -> Option<String>,
+    FPeHdr: Fn(&Path) -> Option<(u32, u32, u32)>,
+    FPeSec: Fn(&Path) -> Option<String>,
+{
+    if pid == 0 || pid == 4 || fingerprints.is_empty() {
+        return None;
+    }
+    let resolved_image = resolve_and_normalize_path(image_path, None);
+    if resolved_image.is_empty() || is_under_any_watched_dir(&resolved_image, watched_dirs) {
+        return None;
+    }
+    if !is_eligible_for_hash_chase(&resolved_image) {
+        return None;
+    }
+
+    let img_path = Path::new(&resolved_image);
+    let process_name = img_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| resolved_image.clone());
+    let cmd_display = command_line.unwrap_or("").trim().to_string();
+
+    let file_size = meta_size_fn(img_path).unwrap_or(0);
+    if file_size > 0
+        && fingerprints.sizes.contains(&file_size)
+        && let Some(actual_sha) = hash_fn(img_path)
+        && let Some(sig) = fingerprints.match_sha256(&actual_sha)
+    {
+        return Some(ProcessBlockDecision {
+            action: BlockAction::EscapedCopyBlocked.label(),
+            target_path: resolved_image.clone(),
+            process_name,
+            command_line: cmd_display,
+            details: format!(
+                "监控目录外进程命中已追踪样本 SHA-256 ({}), 原路径: {}, 脱管路径: {} (PID {})",
+                short_hash(&sig.sha256),
+                sig.original_path,
+                resolved_image,
+                pid
+            ),
+            reason: BlockReason::EscapedCopy {
+                original_path: sig.original_path.clone(),
+                match_kind: "sha256".to_string(),
+                matched_hash: sig.sha256.clone(),
+            },
+        });
+    }
+
+    if file_size > 0
+        && !fingerprints.by_pe_header.is_empty()
+        && let Some(hdr_key) = pe_header_fn(img_path)
+        && fingerprints.by_pe_header.contains_key(&hdr_key)
+        && let Some(sec_hash) = pe_section_hash_fn(img_path)
+        && let Some(sig) = fingerprints.match_pe_section(hdr_key, &sec_hash)
+    {
+        return Some(ProcessBlockDecision {
+            action: BlockAction::EscapedCopyBlocked.label(),
+            target_path: resolved_image.clone(),
+            process_name,
+            command_line: cmd_display,
+            details: format!(
+                "监控目录外进程命中已追踪 PE 代码节指纹 (节哈希 {}, 原路径: {}), 脱管路径: {} (PID {})",
+                short_hash(&sec_hash),
+                sig.original_path,
+                resolved_image,
+                pid
+            ),
+            reason: BlockReason::EscapedCopy {
+                original_path: sig.original_path.clone(),
+                match_kind: "pe_section".to_string(),
+                matched_hash: sec_hash,
+            },
+        });
+    }
+
+    None
+}
+
+fn is_eligible_for_hash_chase(norm_path: &str) -> bool {
+    let key = normalize_path_key(norm_path);
+    if key.len() < 4 || key.as_bytes()[1] != b':' || key.as_bytes()[2] != b'\\' {
+        return false;
+    }
+    let after_drive = &key[2..]; // starts with '\'
+    if after_drive.starts_with(r"\windows\") {
+        return after_drive.starts_with(r"\windows\temp\")
+            || after_drive.starts_with(r"\windows\tasks\");
+    }
+    if after_drive.starts_with(r"\program files\")
+        || after_drive.starts_with(r"\program files (x86)\")
+    {
+        return false;
+    }
+    true
+}
+
 /// Core pure evaluation routine (used by ETW, process snapshot, and unit tests).
 pub fn evaluate_process_decision(
     pid: u32,
@@ -1435,7 +2508,7 @@ where
         return None;
     }
 
-    // 2. Proxy/Script host inspection (CommandLine + PEB CurrentDirectory)
+    // 2. Proxy/Script/ACL/Copy host inspection (CommandLine + PEB CurrentDirectory)
     if !PROXY_HOST_EXES.contains(&proc_lower.as_str()) {
         return None;
     }
@@ -1452,14 +2525,19 @@ where
 
     let is_acl_tool = ACL_TOOL_EXES.contains(&proc_lower.as_str());
     let has_acl_mod_cmd = command_has_acl_modification_intent_for_host(raw_cmd, &proc_lower);
+    let is_copy_tool = COPY_TOOL_EXES.contains(&proc_lower.as_str());
+    let has_copy_exfil_cmd = command_has_copy_exfil_intent_for_host(raw_cmd, &proc_lower);
     let candidates = extract_command_candidates_for_host(raw_cmd, &proc_lower, has_acl_mod_cmd);
 
     // Build effective CWDs: PEB CurrentDirectory plus any watched directories entered inline
-    // via cd/cd /d/chdir/pushd/Set-Location/sl/Push-Location or referenced as an existing directory.
+    // via cd/cd /d/chdir/pushd/Set-Location/sl/Push-Location or referenced as an existing directory
+    // (or source directory of robocopy/xcopy/copy commands).
     let mut effective_cwds: Vec<String> = Vec::new();
     if let Some(ref cwd) = norm_cwd {
         effective_cwds.push(cwd.clone());
     }
+    let is_robocopy_proc = proc_lower == "robocopy.exe"
+        || raw_cmd.to_ascii_lowercase().contains("robocopy");
     for cand in &candidates {
         let mut bases: Vec<Option<String>> = vec![norm_cwd.clone()];
         for eff in &effective_cwds {
@@ -1467,9 +2545,15 @@ where
         }
         for base in &bases {
             let dir_resolved = resolve_and_normalize_path(&cand.text, base.as_deref());
+            let dir_p = Path::new(&dir_resolved);
+            let copy_src_dir_hint = (is_copy_tool || has_copy_exfil_cmd)
+                && dir_p.extension().is_none()
+                && !cand.text.contains('*')
+                && !cand.text.contains('?')
+                && (!exists_fn(dir_p) || (is_robocopy_proc && !is_pe_fn(dir_p)));
             if !dir_resolved.is_empty()
                 && is_equal_or_under_any_watched_dir(&dir_resolved, watched_dirs)
-                && (cand.after_cd_flag || Path::new(&dir_resolved).is_dir())
+                && (cand.after_cd_flag || dir_p.is_dir() || copy_src_dir_hint)
                 && !effective_cwds
                     .iter()
                     .any(|x| x.eq_ignore_ascii_case(&dir_resolved))
@@ -1527,6 +2611,31 @@ where
     // target, do not probe PATHEXT on principal names such as `Everyone:F`.
     if is_acl_tool {
         return None;
+    }
+
+    // Pass 1.5: Intercept copy/move/bulk-read commands (`Copy-Item`, `cpi`, `copy`, `xcopy`,
+    // `robocopy`, `Move-Item`, `[IO.File]::Copy`, `[IO.File]::ReadAllBytes`) targeting watched
+    // executables/scripts or executable wildcards, while preserving 0-FP on media/text assets.
+    if is_copy_tool || has_copy_exfil_cmd {
+        if let Some(copy_decision) = evaluate_copy_exfil_candidates(
+            pid,
+            &proc_lower,
+            &process_name,
+            &cmd_display,
+            norm_cwd.as_deref(),
+            &effective_cwds,
+            &candidates,
+            watched_dirs,
+            whitelist,
+            hash_fn,
+            exists_fn,
+            is_pe_fn,
+        ) {
+            return Some(copy_decision);
+        }
+        if is_copy_tool {
+            return None;
+        }
     }
 
     // Pass 2: General script/proxy host execution target inspection
@@ -1783,13 +2892,16 @@ fn text_has_acl_mod_intent(text: &str) -> bool {
     false
 }
 
-fn command_has_acl_modification_intent_for_host(raw_cmd: &str, proc_lower: &str) -> bool {
-    if text_has_acl_mod_intent(raw_cmd) {
+fn command_has_intent_for_host<F>(raw_cmd: &str, proc_lower: &str, matcher: &F) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    if matcher(raw_cmd) {
         return true;
     }
     if proc_lower == "cmd.exe" && raw_cmd.contains('^') {
         let de_careted = raw_cmd.replace('^', "");
-        if text_has_acl_mod_intent(&de_careted) {
+        if matcher(&de_careted) {
             return true;
         }
     }
@@ -1799,7 +2911,7 @@ fn command_has_acl_modification_intent_for_host(raw_cmd: &str, proc_lower: &str)
     ) {
         if raw_cmd.contains('`') {
             let de_ticked = raw_cmd.replace('`', "");
-            if text_has_acl_mod_intent(&de_ticked) {
+            if matcher(&de_ticked) {
                 return true;
             }
         }
@@ -1810,8 +2922,8 @@ fn command_has_acl_modification_intent_for_host(raw_cmd: &str, proc_lower: &str)
             if expect_enc {
                 expect_enc = false;
                 if let Some(decoded) = decode_powershell_encoded_command(arg) {
-                    if text_has_acl_mod_intent(&decoded)
-                        || (decoded.contains('`') && text_has_acl_mod_intent(&decoded.replace('`', "")))
+                    if matcher(&decoded)
+                        || (decoded.contains('`') && matcher(&decoded.replace('`', "")))
                     {
                         return true;
                     }
@@ -1827,6 +2939,295 @@ fn command_has_acl_modification_intent_for_host(raw_cmd: &str, proc_lower: &str)
         }
     }
     false
+}
+
+fn command_has_acl_modification_intent_for_host(raw_cmd: &str, proc_lower: &str) -> bool {
+    command_has_intent_for_host(raw_cmd, proc_lower, &text_has_acl_mod_intent)
+}
+
+fn text_has_copy_exfil_intent(text: &str) -> bool {
+    let low_full = text.to_ascii_lowercase();
+    if COPY_EXFIL_APIS.iter().any(|api| low_full.contains(api)) {
+        return true;
+    }
+
+    let check_script_chunks = |script: &str| -> bool {
+        for chunk in split_compound_chunks_quote_aware(script) {
+            let words = split_quote_aware_words(chunk);
+            for word in &words {
+                let cleaned = word.trim().trim_matches('"').trim_matches('\'').trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let low = cleaned.to_ascii_lowercase();
+                if low.starts_with('-') || (low.starts_with('/') && !low.starts_with("//")) {
+                    continue;
+                }
+                let cmd_leaf = low.rsplit(['\\', '/']).next().unwrap_or(&low);
+                let cmd_base = cmd_leaf.strip_suffix(".exe").unwrap_or(cmd_leaf);
+                if matches!(cmd_base, "&" | "." | "call") {
+                    continue;
+                }
+                if COPY_EXFIL_COMMANDS.contains(&cmd_base) || matches!(cmd_base, "cp" | "mv") {
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    };
+
+    let args = split_win32_args(text);
+    if !args.is_empty() {
+        let host_low = args[0]
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let host_leaf = host_low.rsplit(['\\', '/']).next().unwrap_or(&host_low);
+        if matches!(
+            host_leaf,
+            "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "powershell_ise" | "powershell_ise.exe"
+        ) {
+            let mut idx = 1usize;
+            while idx < args.len() {
+                let low = args[idx].trim().to_ascii_lowercase();
+                if host_leaf.starts_with("cmd") {
+                    if matches!(low.as_str(), "/c" | "/k" | "/r") {
+                        let tail = args[idx + 1..].join(" ");
+                        return check_script_chunks(&tail);
+                    }
+                    for prefix in ["/c", "/k", "/r"] {
+                        if low.starts_with(prefix) && args[idx].len() > prefix.len() {
+                            let first = args[idx][prefix.len()..].trim();
+                            let tail = if args.len() > idx + 1 {
+                                format!("{} {}", first, args[idx + 1..].join(" "))
+                            } else {
+                                first.to_string()
+                            };
+                            return check_script_chunks(&tail);
+                        }
+                    }
+                } else {
+                    if matches!(low.as_str(), "-command" | "-c" | "/c") {
+                        let tail = args[idx + 1..].join(" ");
+                        return check_script_chunks(&tail);
+                    }
+                    if matches!(
+                        low.as_str(),
+                        "-executionpolicy" | "-ep" | "-windowstyle" | "-w" | "-inputformat" | "-outputformat"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if matches!(low.as_str(), "-file" | "-f" | "/file" | "/f") {
+                        return false;
+                    }
+                    if !low.starts_with('-') && !low.starts_with('/') {
+                        let tail = args[idx..].join(" ");
+                        return check_script_chunks(&tail);
+                    }
+                }
+                idx += 1;
+            }
+            return false;
+        }
+    }
+
+    check_script_chunks(text)
+}
+
+fn command_has_copy_exfil_intent_for_host(raw_cmd: &str, proc_lower: &str) -> bool {
+    command_has_intent_for_host(raw_cmd, proc_lower, &text_has_copy_exfil_intent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_copy_exfil_candidates<FHash, FExists, FPe>(
+    pid: u32,
+    proc_lower: &str,
+    process_name: &str,
+    cmd_display: &str,
+    norm_cwd: Option<&str>,
+    effective_cwds: &[String],
+    candidates: &[CandidateArg],
+    watched_dirs: &[String],
+    whitelist: &[WhitelistEntry],
+    hash_fn: &FHash,
+    exists_fn: &FExists,
+    is_pe_fn: &FPe,
+) -> Option<ProcessBlockDecision>
+where
+    FHash: Fn(&Path) -> Option<String>,
+    FExists: Fn(&Path) -> bool,
+    FPe: Fn(&Path) -> bool,
+{
+    let mut resolve_bases: Vec<Option<&str>> = vec![norm_cwd];
+    for eff in effective_cwds {
+        if !resolve_bases.contains(&Some(eff.as_str())) {
+            resolve_bases.push(Some(eff.as_str()));
+        }
+    }
+
+    let is_robocopy = proc_lower == "robocopy.exe"
+        || cmd_display.to_ascii_lowercase().contains("robocopy");
+    let mut has_explicit_safe_filter = false;
+    let mut first_watched_source_dir: Option<String> = None;
+
+    for cand in candidates {
+        if cand.is_acl_non_target || cand.after_cd_flag {
+            continue;
+        }
+        let trimmed = cand.text.trim();
+        let is_switch =
+            trimmed.starts_with('-') || (trimmed.starts_with('/') && !trimmed.starts_with("//"));
+        if trimmed.is_empty()
+            || is_switch
+            || trimmed.starts_with('$')
+            || trimmed.starts_with('[')
+            || trimmed.contains("]::")
+        {
+            continue;
+        }
+
+        let clean_low = trimmed.to_ascii_lowercase();
+        let leaf_raw = clean_low.rsplit(['\\', '/']).next().unwrap_or(&clean_low);
+        let leaf_base = leaf_raw.strip_suffix(".exe").unwrap_or(leaf_raw);
+        if COPY_EXFIL_COMMANDS.contains(&leaf_base)
+            || matches!(leaf_base, "cp" | "mv" | "copy" | "cmd" | "powershell" | "pwsh")
+            || is_common_shell_keyword(&clean_low)
+        {
+            continue;
+        }
+
+        // Track wildcard copy targets (`*`, `*.*`, `*.exe`, `*.ps1`, `...\431960\*.bat`, etc.)
+        if trimmed.contains('*') || trimmed.contains('?') {
+            let ext = Path::new(leaf_raw)
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let wildcard_is_all = leaf_raw == "*" || leaf_raw == "*.*" || ext == "*";
+            let wildcard_is_exec = wildcard_is_all || BLOCKED_TARGET_EXTS.contains(&ext.as_str());
+
+            for &base in &resolve_bases {
+                let target_base = normalize_acl_target_candidate(trimmed, base);
+                let resolved_wild = resolve_and_normalize_path(trimmed, base);
+                let in_watched = (!resolved_wild.is_empty()
+                    && is_under_any_watched_dir(&resolved_wild, watched_dirs))
+                    || (!target_base.is_empty()
+                        && is_equal_or_under_any_watched_dir(&target_base, watched_dirs));
+                if !in_watched {
+                    continue;
+                }
+                if wildcard_is_exec {
+                    let hit = if !resolved_wild.is_empty() {
+                        resolved_wild
+                    } else {
+                        target_base
+                    };
+                    return Some(ProcessBlockDecision {
+                        action: "拦截外拷监控目标命令",
+                        target_path: hit.clone(),
+                        process_name: process_name.to_string(),
+                        command_line: cmd_display.to_string(),
+                        details: format!(
+                            "拦截 {} 对监控目录执行含可执行通配符的外拷/移动命令: {} (PID {})",
+                            process_name, hit, pid
+                        ),
+                        reason: BlockReason::CopyExfilCommand { target: hit },
+                    });
+                } else {
+                    has_explicit_safe_filter = true;
+                }
+            }
+            continue;
+        }
+
+        for &base in &resolve_bases {
+            let resolved = resolve_and_normalize_path(trimmed, base);
+            if resolved.is_empty() || !is_equal_or_under_any_watched_dir(&resolved, watched_dirs) {
+                continue;
+            }
+            let target_path = Path::new(&resolved);
+            let looks_like_dir = target_path.is_dir()
+                || (target_path.extension().is_none()
+                    && (!exists_fn(target_path) || (is_robocopy && !is_pe_fn(target_path))));
+            if !is_under_any_watched_dir(&resolved, watched_dirs) || looks_like_dir {
+                if first_watched_source_dir.is_none() {
+                    first_watched_source_dir = Some(resolved);
+                }
+                continue;
+            }
+
+            let ext = target_path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_dangerous_ext = BLOCKED_TARGET_EXTS.contains(&ext.as_str());
+            let is_file = exists_fn(target_path);
+            let is_disguised_pe = is_file && is_pe_fn(target_path);
+
+            if is_dangerous_ext || is_disguised_pe {
+                if let Some(reason) =
+                    check_target_against_whitelist(&resolved, whitelist, hash_fn, false)
+                {
+                    let (final_reason, details) = match reason {
+                        wt @ BlockReason::WhitelistTampered { .. } => (
+                            wt,
+                            format!(
+                                "拦截 {} 针对已篡改白名单文件的外拷/读取命令: {} (PID {})",
+                                process_name, resolved, pid
+                            ),
+                        ),
+                        _ => (
+                            BlockReason::CopyExfilCommand {
+                                target: resolved.clone(),
+                            },
+                            format!(
+                                "拦截 {} 试图外拷/读取监控目录可执行目标: {} (CWD: {}, PID {})",
+                                process_name,
+                                resolved,
+                                norm_cwd.unwrap_or("-"),
+                                pid
+                            ),
+                        ),
+                    };
+                    return Some(ProcessBlockDecision {
+                        action: "拦截外拷监控目标命令",
+                        target_path: resolved,
+                        process_name: process_name.to_string(),
+                        command_line: cmd_display.to_string(),
+                        details,
+                        reason: final_reason,
+                    });
+                } else {
+                    has_explicit_safe_filter = true;
+                }
+            } else if !ext.is_empty() {
+                has_explicit_safe_filter = true;
+            }
+        }
+    }
+
+    // Whole-directory `robocopy <watched_dir> <dest>` without a safe explicit file filter defaults
+    // to `*.*` (copies executables too); block unless an explicit safe filter (`bg.jpg`/`*.jpg`)
+    // was provided.
+    if is_robocopy
+        && !has_explicit_safe_filter
+        && let Some(src_dir) = first_watched_source_dir
+    {
+        return Some(ProcessBlockDecision {
+            action: "拦截外拷监控目标命令",
+            target_path: src_dir.clone(),
+            process_name: process_name.to_string(),
+            command_line: cmd_display.to_string(),
+            details: format!(
+                "拦截 robocopy 未限定安全过滤地批量复制监控目录: {} (PID {})",
+                src_dir, pid
+            ),
+            reason: BlockReason::CopyExfilCommand { target: src_dir },
+        });
+    }
+
+    None
 }
 
 fn short_hash(h: &str) -> &str {
@@ -2262,9 +3663,20 @@ fn extract_embedded_path_candidates(
             // Do not start inside an alphanumeric identifier (e.g. `http://...`)
             if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
                 let mut end = i;
+                let mut open_parens = 0usize;
                 while end < len {
                     let ch = bytes[end];
-                    if matches!(ch, b'"' | b'\'' | b',' | b';' | b'|' | b'&' | b'>' | b'<' | b'\r' | b'\n') {
+                    if ch == b'(' {
+                        open_parens += 1;
+                    } else if ch == b')' {
+                        if open_parens == 0 {
+                            break;
+                        }
+                        open_parens -= 1;
+                    } else if matches!(
+                        ch,
+                        b'"' | b'\'' | b',' | b';' | b'|' | b'&' | b'>' | b'<' | b'\r' | b'\n'
+                    ) {
                         break;
                     }
                     end += 1;
@@ -3221,5 +4633,451 @@ mod tests {
             });
         }
         out
+    }
+
+    #[test]
+    fn test_blocked_exit_code_and_event_log_non_panic() {
+        assert_eq!(BLOCKED_EXIT_CODE, 0xC000_0022);
+        // Must gracefully tolerate non-elevated execution without panicking.
+        log_windows_event(1001, false, "WEExecGuard unit test verification");
+    }
+
+    #[test]
+    fn test_copy_exfil_command_interception_and_zero_false_positives() {
+        let watched = mock_watched();
+        let wl = Vec::new();
+        let outside_cwd = r"C:\Users\alice\Desktop";
+        let inside_cwd = r"F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057";
+
+        let malicious_cmds = [
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "Copy-Item 'F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.exe' 'C:\Temp\evil.exe'""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "cpi 'F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.exe' 'C:\Temp\evil.exe'""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "Move-Item 'F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.bat' 'C:\Temp\evil.bat'""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "[System.IO.File]::Copy('F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.exe','C:\Temp\evil.exe')""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "$b=[IO.File]::ReadAllBytes('F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.exe')""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\cmd.exe",
+                r"cmd.exe /c copy evil.exe C:\Temp\evil.exe",
+                inside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\xcopy.exe",
+                r#"xcopy.exe /Y "F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\evil.exe" C:\Temp\"#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\robocopy.exe",
+                r#"robocopy.exe "F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057" C:\Temp evil.exe"#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\robocopy.exe",
+                r#"robocopy.exe "F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057" C:\Temp *.*"#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\robocopy.exe",
+                r#"robocopy.exe "F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057" C:\Temp"#,
+                outside_cwd,
+            ),
+        ];
+
+        for (exe, cmd, cwd) in malicious_cmds {
+            let dec = evaluate_process_decision_with(
+                5001,
+                exe,
+                Some(cmd),
+                Some(cwd),
+                &watched,
+                &wl,
+                &|_| None,
+                &|_| true,
+                &|_| false,
+            );
+            assert!(
+                matches!(
+                    dec.as_ref().map(|d| &d.reason),
+                    Some(BlockReason::CopyExfilCommand { .. })
+                ),
+                "Expected CopyExfilCommand for `{}`, got: {:?}",
+                cmd,
+                dec
+            );
+        }
+
+        // EncodedCommand exfiltration must also be intercepted.
+        let enc_script =
+            "[IO.File]::ReadAllBytes('F:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960\\1551961057\\evil.exe')";
+        let enc_utf16: Vec<u8> = enc_script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let enc_b64 = encode_base64_for_test(&enc_utf16);
+        let dec_enc = evaluate_process_decision_with(
+            5002,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            Some(&format!("powershell.exe -EncodedCommand {}", enc_b64)),
+            Some(outside_cwd),
+            &watched,
+            &wl,
+            &|_| None,
+            &|_| true,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                dec_enc.as_ref().map(|d| &d.reason),
+                Some(BlockReason::CopyExfilCommand { .. })
+            ),
+            "EncodedCommand CopyExfilCommand must be blocked, got: {:?}",
+            dec_enc
+        );
+
+        // Benign / non-executable copies & external copies must produce ZERO false positives.
+        let safe_cmds = [
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "Copy-Item 'F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\bg.jpg' 'C:\Temp\bg.jpg'""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "$j=[IO.File]::ReadAllBytes('F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057\project.json')""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                r#"powershell.exe -Command "Copy-Item 'C:\Tools\good.exe' 'C:\Temp\good.exe'""#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\robocopy.exe",
+                r#"robocopy.exe "F:\Program Files (x86)\Steam\steamapps\workshop\content\431960\1551961057" C:\Temp *.jpg"#,
+                outside_cwd,
+            ),
+            (
+                r"C:\Windows\System32\robocopy.exe",
+                r"robocopy.exe C:\SrcTools C:\Temp *.*",
+                outside_cwd,
+            ),
+        ];
+
+        for (exe, cmd, cwd) in safe_cmds {
+            let dec = evaluate_process_decision_with(
+                5003,
+                exe,
+                Some(cmd),
+                Some(cwd),
+                &watched,
+                &wl,
+                &|_| None,
+                &|_| true,
+                &|_| false,
+            );
+            assert!(
+                dec.is_none(),
+                "Harmless copy command `{}` must NOT be blocked, got: {:?}",
+                cmd,
+                dec
+            );
+        }
+    }
+
+    fn build_synthetic_pe(timestamp: u32, code_fill: u8) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        let off = 0x80usize;
+        pe[off..off + 4].copy_from_slice(b"PE\0\0");
+        pe[off + 4..off + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[off + 8..off + 12].copy_from_slice(&timestamp.to_le_bytes());
+        pe[off + 20..off + 22].copy_from_slice(&0xF0u16.to_le_bytes()); // OptionalHeader size
+        let opt = off + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[opt + 56..opt + 60].copy_from_slice(&0x10000u32.to_le_bytes()); // SizeOfImage
+        // Section header immediately after 0xF0 optional header: at 0x80 + 24 + 0xF0 = 0x188
+        let sec = opt + 0xF0;
+        pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes()); // VirtualSize
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes()); // SizeOfRawData
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE|EXECUTE|READ
+        pe[0x200..0x300].fill(code_fill);
+        pe
+    }
+
+    #[test]
+    fn test_escaped_copy_hash_chase_and_overlay_pe_section_defeat() {
+        let base = std::env::temp_dir().join(format!(
+            "we_exec_guard_chase_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let watched_dir = base.join("431960");
+        let item_dir = watched_dir.join("777777");
+        let stage_dir = base.join("staging");
+        fs::create_dir_all(&item_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let watched = vec![normalize_path_display(&watched_dir)];
+        let orig_exe = item_dir.join("payload.exe");
+        let exact_copy = stage_dir.join("renamed_exact.exe");
+        let overlay_copy = stage_dir.join("renamed_overlay.exe");
+        let unrelated_exe = stage_dir.join("unrelated_good.exe");
+
+        let pe_bytes = build_synthetic_pe(0x6500_1234, 0xCC);
+        fs::write(&orig_exe, &pe_bytes).unwrap();
+        fs::write(&exact_copy, &pe_bytes).unwrap();
+
+        let mut overlay_bytes = pe_bytes.clone();
+        overlay_bytes.extend_from_slice(b"APPENDED_TRAILING_OVERLAY_BYTES_BYPASS_ATTEMPT");
+        fs::write(&overlay_copy, &overlay_bytes).unwrap();
+
+        let unrelated_bytes = build_synthetic_pe(0x1122_3344, 0x90);
+        fs::write(&unrelated_exe, &unrelated_bytes).unwrap();
+
+        let sig = build_sig_for_file(&orig_exe).expect("fingerprint build for PE");
+        assert!(sig.section_hash.is_some());
+        let mut fps = TrackedFingerprints::default();
+        fps.upsert(sig);
+
+        // 1. Exact copied binary outside watched_dirs must be blocked via sha256.
+        let dec_exact = evaluate_escaped_copy_decision(
+            6001,
+            &exact_copy.to_string_lossy(),
+            None,
+            &watched,
+            &fps,
+        )
+        .expect("exact escaped copy must be detected");
+        assert!(matches!(
+            dec_exact.reason,
+            BlockReason::EscapedCopy {
+                ref match_kind,
+                ..
+            } if match_kind == "sha256"
+        ));
+
+        // 2. Overlay-modified binary (changed size + changed full SHA-256) MUST still be caught via pe_section!
+        let dec_overlay = evaluate_escaped_copy_decision(
+            6002,
+            &overlay_copy.to_string_lossy(),
+            None,
+            &watched,
+            &fps,
+        )
+        .expect("overlay escaped copy must still be detected by PE section hash");
+        assert!(matches!(
+            dec_overlay.reason,
+            BlockReason::EscapedCopy {
+                ref match_kind,
+                ..
+            } if match_kind == "pe_section"
+        ));
+
+        // 3. Unrelated external binary must produce 0 false positives.
+        assert!(
+            evaluate_escaped_copy_decision(
+                6003,
+                &unrelated_exe.to_string_lossy(),
+                None,
+                &watched,
+                &fps,
+            )
+            .is_none()
+        );
+
+        // 4. Paths inside System32 must not be chased.
+        assert!(!is_eligible_for_hash_chase(r"C:\Windows\System32\notepad.exe"));
+        assert!(is_eligible_for_hash_chase(r"C:\Windows\Temp\evil.exe"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_inspect_process_hollowing_suspended_child_and_live_zero_fp() {
+        use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        use windows::Win32::System::Memory::{MEM_RESERVE, VirtualAllocEx};
+        use windows::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+
+        // 1. Live clean-desktop sweep must have zero Process Hollowing false positives.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.unwrap();
+        let _snap_guard = HandleGuard(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let empty_fps = TrackedFingerprints::default();
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid != 0
+                    && pid != 4
+                    && pid != std::process::id()
+                    && let Some(finding) = inspect_process_hollowing(pid, &empty_fps)
+                {
+                    panic!(
+                        "Unexpected Process Hollowing false positive on live desktop PID {}: {:?}",
+                        pid, finding
+                    );
+                }
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+
+        // 2. Real CREATE_SUSPENDED child process hollowing simulation:
+        // VirtualAllocEx(MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE) -> write PE header ->
+        // patch PEB.ImageBaseAddress -> verify inspect_process_hollowing catches it and matches
+        // tracked fingerprint, then terminate with BLOCKED_EXIT_CODE (0xC0000022).
+        struct ChildGuard(PROCESS_INFORMATION);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if !self.0.hProcess.is_invalid() {
+                    unsafe {
+                        let _ = TerminateProcess(self.0.hProcess, 1);
+                        let _ = CloseHandle(self.0.hThread);
+                        let _ = CloseHandle(self.0.hProcess);
+                    }
+                }
+            }
+        }
+
+        let app_w: Vec<u16> = r"C:\Windows\System32\cmd.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmd_w: Vec<u16> = "cmd.exe /c exit 0"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                PCWSTR(app_w.as_ptr()),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_SUSPENDED,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+        }
+        .expect("CreateProcessW(CREATE_SUSPENDED) for hollowing test");
+        let child_guard = ChildGuard(pi);
+        let child_pid = child_guard.0.dwProcessId;
+
+        let remote_base = unsafe {
+            VirtualAllocEx(
+                child_guard.0.hProcess,
+                None,
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        assert!(!remote_base.is_null(), "VirtualAllocEx must succeed");
+
+        let pe_hdr = build_synthetic_pe(0x5A5A_5A5A, 0xCC);
+        let mut written = 0usize;
+        unsafe {
+            WriteProcessMemory(
+                child_guard.0.hProcess,
+                remote_base,
+                pe_hdr.as_ptr().cast(),
+                pe_hdr.len(),
+                Some(&mut written),
+            )
+        }
+        .expect("WriteProcessMemory PE header");
+
+        let nt_query = get_nt_query_information_process().unwrap();
+        let mut pbi = PROCESS_BASIC_INFORMATION::default();
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            nt_query(
+                child_guard.0.hProcess,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                (&raw mut pbi).cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        assert!(status.0 >= 0 && !pbi.PebBaseAddress.is_null());
+
+        let new_base = remote_base as usize;
+        unsafe {
+            WriteProcessMemory(
+                child_guard.0.hProcess,
+                ((pbi.PebBaseAddress as usize) + 0x10) as *const c_void,
+                (&raw const new_base).cast(),
+                std::mem::size_of::<usize>(),
+                Some(&mut written),
+            )
+        }
+        .expect("WriteProcessMemory PEB.ImageBaseAddress");
+
+        let mut fps = TrackedFingerprints::default();
+        fps.upsert(TrackedFileSig {
+            path_key: "f:\\431960\\hollow_src.exe".to_string(),
+            original_path: r"F:\431960\hollow_src.exe".to_string(),
+            file_size: 4096,
+            sha256: "deadbeef".to_string(),
+            time_date_stamp: Some(0x5A5A_5A5A),
+            size_of_image: Some(0x10000),
+            entry_point_rva: Some(0x1000),
+            section_hash: Some("cafebabe".to_string()),
+        });
+
+        let finding = inspect_process_hollowing(child_pid, &fps)
+            .expect("inspect_process_hollowing must catch MEM_PRIVATE ImageBaseAddress");
+        assert_eq!(finding.pid, child_pid);
+        assert_eq!(finding.image_base, new_base);
+        assert_eq!(finding.pe_header_key, Some((0x5A5A_5A5A, 0x10000, 0x1000)));
+        assert_eq!(
+            finding.matched_original_path.as_deref(),
+            Some(r"F:\431960\hollow_src.exe")
+        );
+
+        let (term_ok, term_note) =
+            terminate_process_handle_access_denied(Some(child_guard.0.hProcess), child_pid);
+        assert!(term_ok, "terminate failed: {}", term_note);
+        let mut exit_code = 0u32;
+        unsafe { GetExitCodeProcess(child_guard.0.hProcess, &mut exit_code) }.unwrap();
+        assert_eq!(exit_code, BLOCKED_EXIT_CODE);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "we-exec-guard"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Wallpaper Engine Executable Detector & Real-Time Native Blocker"
 license = "MIT"
@@ -33,6 +33,7 @@ features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",

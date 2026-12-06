@@ -3,12 +3,13 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{GetLastError, HANDLE, HWND};
 use windows::Win32::Security::Cryptography::Catalog::{
@@ -31,6 +32,10 @@ use windows::Win32::Security::WinTrust::{
     WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE,
     WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
     WTD_UI_NONE, WTD_UICONTEXT_EXECUTE, WinVerifyTrust,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -93,9 +98,29 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
     None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeFingerprint {
+    pub file_size: u64,
+    pub sha256: String,
+    pub time_date_stamp: u32,
+    pub size_of_image: u32,
+    pub entry_point_rva: u32,
+    pub section_hash: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeParsedHeaders {
+    e_lfanew: u64,
+    num_sections: u16,
+    time_date_stamp: u32,
+    size_of_opt_header: u16,
+    size_of_image: u32,
+    entry_point_rva: u32,
+}
+
 /// Checks whether a file starts with DOS `MZ` magic and points via `e_lfanew` to `PE\0\0`.
 pub fn is_pe_magic(path: &Path) -> bool {
-    let mut file = match open_read_with_retry(path) {
+    let mut file = match open_file_for_read(path) {
         Ok(f) => f,
         Err(_) => return false,
     };
@@ -132,9 +157,166 @@ pub fn is_pe_magic(path: &Path) -> bool {
     pe_sig == *b"PE\0\0"
 }
 
-/// Computes lowercase hex SHA-256 of a file using streaming 64 KiB reads.
-pub fn compute_sha256(path: &Path) -> io::Result<String> {
-    let mut file = open_read_with_retry(path)?;
+fn parse_pe_headers(file: &mut File, file_len: u64) -> Option<PeParsedHeaders> {
+    if file_len < 64 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut dos_hdr = [0u8; 64];
+    file.read_exact(&mut dos_hdr).ok()?;
+    if dos_hdr[0] != b'M' || dos_hdr[1] != b'Z' {
+        return None;
+    }
+
+    let e_lfanew = u32::from_le_bytes([dos_hdr[60], dos_hdr[61], dos_hdr[62], dos_hdr[63]]) as u64;
+    if e_lfanew < 4
+        || e_lfanew > 16 * 1024 * 1024
+        || e_lfanew.saturating_add(24 + 60) > file_len
+    {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(e_lfanew)).ok()?;
+    let mut pe_file_hdr = [0u8; 24];
+    file.read_exact(&mut pe_file_hdr).ok()?;
+    if pe_file_hdr[0..4] != *b"PE\0\0" {
+        return None;
+    }
+
+    let num_sections = u16::from_le_bytes([pe_file_hdr[6], pe_file_hdr[7]]);
+    let time_date_stamp =
+        u32::from_le_bytes([pe_file_hdr[8], pe_file_hdr[9], pe_file_hdr[10], pe_file_hdr[11]]);
+    let size_of_opt_header = u16::from_le_bytes([pe_file_hdr[20], pe_file_hdr[21]]);
+
+    if size_of_opt_header < 60
+        || e_lfanew
+            .saturating_add(24)
+            .saturating_add(size_of_opt_header as u64)
+            > file_len
+    {
+        return None;
+    }
+
+    let mut opt_prefix = [0u8; 60];
+    file.read_exact(&mut opt_prefix).ok()?;
+    let magic = u16::from_le_bytes([opt_prefix[0], opt_prefix[1]]);
+    if magic != 0x010B && magic != 0x020B {
+        return None;
+    }
+
+    let entry_point_rva =
+        u32::from_le_bytes([opt_prefix[16], opt_prefix[17], opt_prefix[18], opt_prefix[19]]);
+    let size_of_image =
+        u32::from_le_bytes([opt_prefix[56], opt_prefix[57], opt_prefix[58], opt_prefix[59]]);
+
+    Some(PeParsedHeaders {
+        e_lfanew,
+        num_sections,
+        time_date_stamp,
+        size_of_opt_header,
+        size_of_image,
+        entry_point_rva,
+    })
+}
+
+/// Reads `(TimeDateStamp, SizeOfImage, AddressOfEntryPoint)` from a PE file's headers.
+pub fn read_pe_header_key(path: &Path) -> Option<(u32, u32, u32)> {
+    let mut file = open_file_for_read(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let hdr = parse_pe_headers(&mut file, file_len)?;
+    Some((hdr.time_date_stamp, hdr.size_of_image, hdr.entry_point_rva))
+}
+
+fn compute_pe_section_hash_from_file(
+    file: &mut File,
+    file_len: u64,
+    hdr: &PeParsedHeaders,
+) -> Option<String> {
+    if hdr.num_sections == 0 || hdr.num_sections > 256 {
+        return None;
+    }
+    let sec_table_off = hdr
+        .e_lfanew
+        .saturating_add(24)
+        .saturating_add(hdr.size_of_opt_header as u64);
+    let sec_table_bytes = (hdr.num_sections as usize) * 40;
+    if sec_table_off.saturating_add(sec_table_bytes as u64) > file_len {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(sec_table_off)).ok()?;
+    let mut sec_table = vec![0u8; sec_table_bytes];
+    file.read_exact(&mut sec_table).ok()?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut hashed_bytes = 0u64;
+
+    for sec in sec_table.chunks_exact(40) {
+        let size_of_raw = u32::from_le_bytes([sec[16], sec[17], sec[18], sec[19]]) as u64;
+        let ptr_to_raw = u32::from_le_bytes([sec[20], sec[21], sec[22], sec[23]]) as u64;
+        if size_of_raw == 0 || ptr_to_raw >= file_len {
+            continue;
+        }
+        let end = ptr_to_raw.saturating_add(size_of_raw).min(file_len);
+        let mut remaining = end - ptr_to_raw;
+        if remaining == 0 {
+            continue;
+        }
+        file.seek(SeekFrom::Start(ptr_to_raw)).ok()?;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..to_read]).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            hashed_bytes += n as u64;
+            remaining -= n as u64;
+        }
+    }
+
+    if hashed_bytes == 0 {
+        return None;
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{:02x}", byte);
+    }
+    Some(hex)
+}
+
+/// Computes SHA-256 exclusively over PE sections' raw data regions (excluding trailing overlays).
+pub fn compute_pe_section_hash(path: &Path) -> Option<String> {
+    let mut file = open_file_for_read(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let hdr = parse_pe_headers(&mut file, file_len)?;
+    compute_pe_section_hash_from_file(&mut file, file_len, &hdr)
+}
+
+/// Computes full PE structural + content fingerprint for escaped-copy & hollowing tracking.
+pub fn compute_pe_fingerprint(path: &Path) -> Option<PeFingerprint> {
+    let mut file = open_file_for_read(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
+    let hdr = parse_pe_headers(&mut file, file_size)?;
+    let section_hash = compute_pe_section_hash_from_file(&mut file, file_size, &hdr)?;
+    let sha256 = compute_sha256_from_file(&mut file).ok()?;
+
+    Some(PeFingerprint {
+        file_size,
+        sha256,
+        time_date_stamp: hdr.time_date_stamp,
+        size_of_image: hdr.size_of_image,
+        entry_point_rva: hdr.entry_point_rva,
+        section_hash,
+    })
+}
+
+fn compute_sha256_from_file(file: &mut File) -> io::Result<String> {
+    file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -153,7 +335,30 @@ pub fn compute_sha256(path: &Path) -> io::Result<String> {
     Ok(hex)
 }
 
-fn open_read_with_retry(path: &Path) -> io::Result<File> {
+/// Computes lowercase hex SHA-256 of a file using streaming 64 KiB reads (`SeBackupPrivilege`-aware).
+pub fn compute_sha256(path: &Path) -> io::Result<String> {
+    let mut file = open_file_for_read(path)?;
+    compute_sha256_from_file(&mut file)
+}
+
+/// Opens a file read-only; if standard open fails with `Access Denied` (e.g. due to
+/// `Deny FILE_READ_DATA`), falls back to Win32 `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS`
+/// so the guard (with `SeBackupPrivilege`) can still scan/hash/quarantine read-locked files.
+pub fn open_file_for_read(path: &Path) -> io::Result<File> {
+    match open_read_plain_with_retry(path) {
+        Ok(f) => Ok(f),
+        Err(plain_err) => {
+            let is_denied = plain_err.kind() == io::ErrorKind::PermissionDenied
+                || plain_err.raw_os_error() == Some(5);
+            if !is_denied {
+                return Err(plain_err);
+            }
+            open_read_backup_semantics_with_retry(path).or(Err(plain_err))
+        }
+    }
+}
+
+fn open_read_plain_with_retry(path: &Path) -> io::Result<File> {
     let mut last_err = None;
     for attempt in 0..4 {
         match File::open(path) {
@@ -171,6 +376,45 @@ fn open_read_with_retry(path: &Path) -> io::Result<File> {
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "open failed")))
 }
 
+fn open_read_backup_semantics_with_retry(path: &Path) -> io::Result<File> {
+    let norm = normalize_path_display(path);
+    let path_h = HSTRING::from(&norm);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    for attempt in 0..4 {
+        let handle_res = unsafe {
+            CreateFileW(
+                PCWSTR(path_h.as_ptr()),
+                FILE_GENERIC_READ.0,
+                share,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        };
+        match handle_res {
+            Ok(h) if !h.is_invalid() => {
+                // SAFETY: `CreateFileW` returned a newly owned valid Win32 file HANDLE.
+                let file = unsafe { File::from_raw_handle(h.0) };
+                return Ok(file);
+            }
+            Ok(_) => {
+                return Err(io::Error::last_os_error());
+            }
+            Err(_) => {
+                let err = io::Error::last_os_error();
+                let is_sharing = err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33);
+                if !is_sharing || attempt == 3 {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::Other, "backup open failed"))
+}
+
 /// Verifies Windows Authenticode digital signature using `WinVerifyTrust`,
 /// falling back to Windows Security Catalog verification for catalog-signed binaries.
 pub fn verify_authenticode(path: &Path, category: &FileCategory) -> SignatureStatus {
@@ -180,11 +424,16 @@ pub fn verify_authenticode(path: &Path, category: &FileCategory) -> SignatureSta
 
     let norm = normalize_path_display(path);
     let path_h = HSTRING::from(&norm);
+    let backup_file = open_file_for_read(path).ok();
+    let h_file = backup_file
+        .as_ref()
+        .map(|f| HANDLE(f.as_raw_handle()))
+        .unwrap_or_default();
 
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(path_h.as_ptr()),
-        hFile: HANDLE::default(),
+        hFile: h_file,
         pgKnownSubject: std::ptr::null_mut(),
     };
 
@@ -194,6 +443,7 @@ pub fn verify_authenticode(path: &Path, category: &FileCategory) -> SignatureSta
             pFile: &mut file_info,
         },
     );
+    drop(backup_file);
 
     if status == 0 {
         let signer = extract_signer_display_name(&path_h);
@@ -278,7 +528,7 @@ fn verify_catalog_with_admin(
     path: &Path,
     path_h: &HSTRING,
 ) -> Option<SignatureStatus> {
-    let file = open_read_with_retry(path).ok()?;
+    let file = open_file_for_read(path).ok()?;
     let file_handle = HANDLE(file.as_raw_handle());
 
     let mut hash_len: u32 = 0;
@@ -722,5 +972,79 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn test_pe_fingerprint_ignores_trailing_overlay() {
+        let tmp = std::env::temp_dir().join(format!("we_guard_pe_fp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build minimal synthetic PE32+ with 1 section (.text at raw offset 0x200, size 0x200)
+        let mut pe = vec![0u8; 0x400];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine AMD64
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe[0x88..0x8C].copy_from_slice(&0x6543_2100u32.to_le_bytes()); // TimeDateStamp
+        pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 240
+        // Optional header at 0x98
+        pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // Magic PE32+
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[0xD0..0xD4].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+        // Section header at 0x98 + 0xF0 = 0x188
+        pe[0x188..0x18D].copy_from_slice(b".text");
+        pe[0x198..0x19C].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        pe[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        // Section raw payload at 0x200..0x400
+        for (i, byte) in pe[0x200..0x400].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+
+        let orig_path = tmp.join("sample.exe");
+        fs::write(&orig_path, &pe).unwrap();
+
+        // Append random trailing overlay bytes (like an attacker evading SHA-256)
+        let mut padded = pe.clone();
+        padded.extend_from_slice(b"EXTRA_OVERLAY_GARBAGE_BYTES_1234567890");
+        let padded_path = tmp.join("sample_padded.exe");
+        fs::write(&padded_path, &padded).unwrap();
+
+        let fp_orig = compute_pe_fingerprint(&orig_path).expect("orig fp");
+        let fp_pad = compute_pe_fingerprint(&padded_path).expect("padded fp");
+
+        assert_ne!(fp_orig.file_size, fp_pad.file_size);
+        assert_ne!(fp_orig.sha256, fp_pad.sha256);
+        assert_eq!(fp_orig.time_date_stamp, 0x6543_2100);
+        assert_eq!(fp_orig.size_of_image, 0x4000);
+        assert_eq!(fp_orig.entry_point_rva, 0x1000);
+        assert_eq!(
+            read_pe_header_key(&orig_path),
+            Some((0x6543_2100, 0x4000, 0x1000))
+        );
+        assert_eq!(read_pe_header_key(&orig_path), read_pe_header_key(&padded_path));
+        assert_eq!(fp_orig.section_hash, fp_pad.section_hash);
+        assert_eq!(
+            compute_pe_section_hash(&orig_path),
+            compute_pe_section_hash(&padded_path)
+        );
+
+        // Verify on a real Windows PE too (e.g. cmd.exe copied + padded)
+        let sys_cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        if sys_cmd.exists() {
+            let mut cmd_bytes = fs::read(&sys_cmd).unwrap();
+            cmd_bytes.extend_from_slice(&[0xAB; 19]);
+            let cmd_pad = tmp.join("cmd_padded.exe");
+            fs::write(&cmd_pad, &cmd_bytes).unwrap();
+            assert_eq!(read_pe_header_key(&sys_cmd), read_pe_header_key(&cmd_pad));
+            assert_eq!(
+                compute_pe_section_hash(&sys_cmd),
+                compute_pe_section_hash(&cmd_pad)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

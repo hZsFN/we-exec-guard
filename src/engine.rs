@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,13 +12,13 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::acl;
 use crate::config::{
-    AppConfig, BlockLogEntry, DetectedItem, GuardEvent, ItemStatus, QuarantineRecord,
-    WhitelistEntry, append_block_log_to, block_log_path, clear_block_logs_at, config_path,
-    ensure_app_dirs, is_path_under_dir, normalize_path_display, normalize_path_key,
+    AppConfig, BlockAction, BlockLogEntry, DetectedItem, FileCategory, GuardEvent, ItemStatus,
+    QuarantineRecord, WhitelistEntry, append_block_log_to, block_log_path, clear_block_logs_at,
+    config_path, ensure_app_dirs, is_path_under_dir, normalize_path_display, normalize_path_key,
     quarantine_dir, quarantine_manifest_path, read_block_logs_from,
 };
 use crate::discovery::{self, DiscoveryResult};
-use crate::etw_guard::{self, EtwGuard, GuardPolicy};
+use crate::etw_guard::{self, EtwGuard, GuardPolicy, SharedFingerprints, TrackedFileSig};
 use crate::quarantine;
 use crate::scanner;
 use crate::watcher::{DirWatcher, FsWatchEvent};
@@ -271,6 +271,7 @@ struct EngineInner {
     storage: StoragePaths,
     config: RwLock<AppConfig>,
     items: RwLock<Vec<DetectedItem>>,
+    fingerprints: SharedFingerprints,
     watcher: Mutex<Option<DirWatcher>>,
     etw: Mutex<Option<EtwGuard>>,
     fallback_poller: Mutex<Option<FallbackPoller>>,
@@ -317,6 +318,7 @@ impl GuardEngine {
                 storage,
                 config: RwLock::new(config),
                 items: RwLock::new(Vec::new()),
+                fingerprints: etw_guard::new_shared_fingerprints(),
                 watcher: Mutex::new(None),
                 etw: Mutex::new(None),
                 fallback_poller: Mutex::new(None),
@@ -423,6 +425,128 @@ impl GuardEngine {
         etw_guard::is_se_debug_enabled()
     }
 
+    /// Returns `true` when `SeBackupPrivilege` was enabled on the current process token.
+    pub fn is_backup_privilege_enabled(&self) -> bool {
+        acl::is_backup_privilege_enabled()
+    }
+
+    /// Returns `true` when real-time Process Hollowing protection is currently active.
+    pub fn is_hollowing_guard_active(&self) -> bool {
+        if !self.inner.protection_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        let cfg = self.get_config();
+        if !cfg.realtime_protection || !cfg.hollowing_guard_enabled {
+            return false;
+        }
+        let etw_active = self
+            .inner
+            .etw
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|e| e.is_hollowing_guard_active()))
+            .unwrap_or(false);
+        let fallback_active = self
+            .inner
+            .fallback_poller
+            .lock()
+            .map(|f| f.is_some())
+            .unwrap_or(false);
+        let patrol_active = self
+            .inner
+            .acl_patrol
+            .lock()
+            .map(|p| p.is_some())
+            .unwrap_or(false);
+        etw_active || fallback_active || patrol_active
+    }
+
+    /// Toggles file-level `Everyone Deny (FILE_EXECUTE | FILE_READ_DATA)` anti-exfil read locking
+    /// on detected non-whitelisted executables/scripts.
+    pub fn set_deny_read_on_executables(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut cfg = self
+                .inner
+                .config
+                .write()
+                .map_err(|_| "配置锁损坏".to_string())?;
+            cfg.deny_read_on_executables = enabled;
+            cfg.save_to(&self.inner.storage.config_file)
+                .map_err(|e| format!("保存配置失败: {}", e))?;
+        }
+
+        if self.inner.protection_running.load(Ordering::SeqCst) {
+            if enabled {
+                let _ = acl::enable_backup_restore_privileges();
+            }
+            let cfg = self.get_config();
+            for item in self.get_items() {
+                if item.status == ItemStatus::Allowed
+                    || cfg.find_whitelist_entry(&item.path).is_some()
+                    || !item.path.is_file()
+                    || !cfg
+                        .watched_dirs
+                        .iter()
+                        .any(|w| is_path_under_dir(&item.path, Path::new(w)))
+                {
+                    continue;
+                }
+                if enabled {
+                    self.ensure_fingerprint_cached(&item.path);
+                }
+                let _guard = SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
+                let _ = acl::ensure_file_blocked_with_read(&item.path, cfg.dir_inherit_acl, enabled);
+            }
+        }
+        Ok(())
+    }
+
+    /// Toggles external escaped-copy SHA-256 / PE section-hash chasing.
+    pub fn set_hash_chase_enabled(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut cfg = self
+                .inner
+                .config
+                .write()
+                .map_err(|_| "配置锁损坏".to_string())?;
+            cfg.hash_chase_enabled = enabled;
+            cfg.save_to(&self.inner.storage.config_file)
+                .map_err(|e| format!("保存配置失败: {}", e))?;
+        }
+        self.sync_etw_policy();
+        Ok(())
+    }
+
+    /// Toggles real-time Process Hollowing inspection (`Kernel-Audit-API-Calls` + `MEM_PRIVATE` check).
+    pub fn set_hollowing_guard_enabled(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut cfg = self
+                .inner
+                .config
+                .write()
+                .map_err(|_| "配置锁损坏".to_string())?;
+            cfg.hollowing_guard_enabled = enabled;
+            cfg.save_to(&self.inner.storage.config_file)
+                .map_err(|e| format!("保存配置失败: {}", e))?;
+        }
+        let need_refresh = enabled
+            && self.inner.protection_running.load(Ordering::SeqCst)
+            && self.get_config().etw_enabled
+            && !self
+                .inner
+                .etw
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.is_audit_provider_active()))
+                .unwrap_or(false);
+        if need_refresh {
+            self.refresh_runtime_monitors()?;
+        } else {
+            self.sync_etw_policy();
+        }
+        Ok(())
+    }
+
     fn is_path_acl_suppressed(&self, path: &Path) -> bool {
         let key = normalize_path_key(path);
         let now = Instant::now();
@@ -440,6 +564,22 @@ impl GuardEngine {
             .acl_suppress
             .lock()
             .map(|mut s| s.is_disposal_suppressed(&key, now))
+            .unwrap_or(false)
+    }
+
+    fn clear_disposal_suppression(&self, path: &Path) {
+        let key = normalize_path_key(path);
+        if let Ok(mut s) = self.inner.acl_suppress.lock() {
+            s.active_disposals.remove(&key);
+            s.cooldown_disposals.remove(&key);
+        }
+    }
+
+    fn is_global_acl_active(&self) -> bool {
+        self.inner
+            .acl_suppress
+            .lock()
+            .map(|s| s.global_depth > 0)
             .unwrap_or(false)
     }
 
@@ -522,6 +662,11 @@ impl GuardEngine {
             if let Ok(mut items) = self.inner.items.write() {
                 items.retain(|i| !is_path_under_dir(&i.path, Path::new(&disp)));
             }
+            if let Ok(mut fp) = self.inner.fingerprints.write() {
+                fp.by_path
+                    .retain(|_, sig| !is_path_under_dir(Path::new(&sig.original_path), Path::new(&disp)));
+                fp.rebuild_indexes();
+            }
             if self.inner.protection_running.load(Ordering::SeqCst) {
                 self.refresh_runtime_monitors()?;
             }
@@ -584,12 +729,41 @@ impl GuardEngine {
             dirs: watched.clone(),
         });
 
+        let protect_active =
+            self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
+        if protect_active && cfg.deny_read_on_executables {
+            let _ = acl::enable_backup_restore_privileges();
+        }
+
+        let prev_items_map: HashMap<String, DetectedItem> = self
+            .get_items()
+            .into_iter()
+            .map(|i| (normalize_path_key(&i.path), i))
+            .collect();
+        let prev_fps_map: HashMap<String, TrackedFileSig> = self
+            .inner
+            .fingerprints
+            .read()
+            .map(|fp| fp.by_path.clone())
+            .unwrap_or_default();
+
         let raw_items = scanner::scan_all_dirs(&watched, &cfg);
-        let protect_active = self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
-        let mut processed = Vec::with_capacity(raw_items.len());
+        // Hold global active depth (with 0 global cooldown) until `fingerprints` and `items` are
+        // committed, preventing DirWatcher SECURITY echoes from racing ahead of `items.write()`.
+        let _scan_active_guard = protect_active.then(|| SelfAclGuard::global(&self.inner, Duration::ZERO));
+        let mut processed = Vec::with_capacity(raw_items.len() + prev_items_map.len());
+        let mut seen_keys = HashSet::with_capacity(raw_items.len());
         let mut tampered_paths: Vec<(PathBuf, String, String)> = Vec::new();
+        let mut tracked_sigs: Vec<TrackedFileSig> = Vec::new();
 
         for mut item in raw_items {
+            let item_key = normalize_path_key(&item.path);
+            seen_keys.insert(item_key.clone());
+
+            if let Some(prev) = prev_items_map.get(&item_key) {
+                preserve_read_locked_item_metadata(&mut item, prev, &cfg);
+            }
+
             if !cfg.include_dlls && item.category.is_dll_like() && item.status != ItemStatus::Tampered {
                 continue;
             }
@@ -600,12 +774,23 @@ impl GuardEngine {
                         .find_whitelist_entry(&item.path)
                         .map(|e| e.sha256.clone())
                         .unwrap_or_default();
-                    let _ = acl::apply_file_block(&item.path);
+                    if let Some(sig) = build_or_preserve_sig(&item, prev_fps_map.get(&item_key)) {
+                        tracked_sigs.push(sig);
+                    }
+                    let _guard =
+                        SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
+                    let _ = acl::ensure_file_blocked_with_read(
+                        &item.path,
+                        false,
+                        cfg.deny_read_on_executables,
+                    );
                     item.acl_blocked = acl::is_file_execute_blocked(&item.path).unwrap_or(true);
                     tampered_paths.push((item.path.clone(), expected, item.sha256.clone()));
                 }
                 ItemStatus::Allowed => {
-                    if acl::is_file_execute_blocked(&item.path).unwrap_or(true) {
+                    if acl::is_file_execute_blocked(&item.path).unwrap_or(true)
+                        || acl::is_file_read_blocked(&item.path).unwrap_or(false)
+                    {
                         let _guard =
                             SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
                         if let Err(e) = acl::apply_file_allow(&item.path) {
@@ -621,10 +806,19 @@ impl GuardEngine {
                     item.acl_blocked = acl::is_file_execute_blocked(&item.path).unwrap_or(false);
                 }
                 _ => {
+                    if let Some(sig) = build_or_preserve_sig(&item, prev_fps_map.get(&item_key)) {
+                        tracked_sigs.push(sig);
+                    }
                     if protect_active {
+                        let had_read_lock = cfg.deny_read_on_executables
+                            && acl::is_file_read_blocked(&item.path).unwrap_or(false);
                         let _guard =
                             SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
-                        if let Err(e) = acl::ensure_file_blocked(&item.path, cfg.dir_inherit_acl) {
+                        if let Err(e) = acl::ensure_file_blocked_with_read(
+                            &item.path,
+                            cfg.dir_inherit_acl,
+                            cfg.deny_read_on_executables,
+                        ) {
                             self.emit_event(GuardEvent::Warning {
                                 message: format!(
                                     "施加阻断 ACL 失败 ({}): {}",
@@ -632,6 +826,22 @@ impl GuardEngine {
                                     e
                                 ),
                             });
+                        } else if cfg.deny_read_on_executables
+                            && !had_read_lock
+                            && acl::is_file_read_blocked(&item.path).unwrap_or(false)
+                        {
+                            self.append_log(BlockLogEntry::new(
+                                "Scan",
+                                BlockAction::ReadLockApplied.label(),
+                                normalize_path_display(&item.path),
+                                "",
+                                0,
+                                "",
+                                format!(
+                                    "已对未放行目标叠加 FILE_READ_DATA 防拷贝锁 (SHA-256: {})",
+                                    item.sha256
+                                ),
+                            ));
                         }
                     }
                     item.acl_blocked = acl::is_file_execute_blocked(&item.path).unwrap_or(false);
@@ -641,6 +851,58 @@ impl GuardEngine {
                 }
             }
             processed.push(item);
+        }
+
+        // Preserve read-locked DisguisedPe items that scanner::scan_all_dirs could not inspect
+        // when SeBackupPrivilege is unavailable (R6.1d).
+        for (prev_key, mut retained) in prev_items_map {
+            if seen_keys.contains(&prev_key) {
+                continue;
+            }
+            if retained.category != FileCategory::DisguisedPe
+                || !retained.path.is_file()
+                || !cfg
+                    .watched_dirs
+                    .iter()
+                    .any(|w| is_path_under_dir(&retained.path, Path::new(w)))
+                || cfg.find_whitelist_entry(&retained.path).is_some()
+                || !acl::is_file_read_blocked(&retained.path).unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&retained.path)
+                && meta.len() != retained.size_bytes
+            {
+                continue;
+            }
+            if protect_active {
+                let _guard =
+                    SelfAclGuard::for_path(&self.inner, &retained.path, SELF_ACL_COOLDOWN);
+                let _ = acl::ensure_file_blocked_with_read(
+                    &retained.path,
+                    cfg.dir_inherit_acl,
+                    cfg.deny_read_on_executables,
+                );
+            }
+            retained.acl_blocked = acl::is_file_execute_blocked(&retained.path).unwrap_or(true);
+            if retained.acl_blocked && retained.status != ItemStatus::Tampered {
+                retained.status = ItemStatus::Blocked;
+            }
+            if let Some(sig) = build_or_preserve_sig(&retained, prev_fps_map.get(&prev_key)) {
+                tracked_sigs.push(sig);
+            }
+            processed.push(retained);
+        }
+
+        processed.sort_by(|a, b| {
+            a.wallpaper_id
+                .cmp(&b.wallpaper_id)
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+                .then_with(|| normalize_path_key(&a.path).cmp(&normalize_path_key(&b.path)))
+        });
+
+        if let Ok(mut fp) = self.inner.fingerprints.write() {
+            fp.replace_all(tracked_sigs);
         }
 
         for (t_path, old_sha, new_sha) in tampered_paths {
@@ -656,6 +918,7 @@ impl GuardEngine {
         if let Ok(mut guard) = self.inner.items.write() {
             *guard = processed.clone();
         }
+        drop(_scan_active_guard);
 
         self.emit_event(GuardEvent::ScanCompleted {
             total_items,
@@ -837,7 +1100,66 @@ impl GuardEngine {
                 }
             }
         }
+        if let Ok(mut fp) = self.inner.fingerprints.write() {
+            fp.replace_all(std::iter::empty());
+        }
         Ok(total_cleared)
+    }
+
+    fn compute_sha256_allowing_temporary_read_unlock(&self, path: &Path) -> Result<String, String> {
+        match scanner::compute_sha256(path) {
+            Ok(sha) => Ok(sha),
+            Err(orig_err) => {
+                if acl::is_file_read_blocked(path).unwrap_or(false) {
+                    let _guard = SelfAclGuard::for_path(&self.inner, path, SELF_ACL_COOLDOWN);
+                    let _ = acl::remove_file_deny(path);
+                    match scanner::compute_sha256(path) {
+                        Ok(sha) => Ok(sha),
+                        Err(e) => {
+                            self.reblock_if_disposal_failed(path);
+                            Err(format!("计算文件 SHA-256 失败: {}", e))
+                        }
+                    }
+                } else {
+                    Err(format!("计算文件 SHA-256 失败: {}", orig_err))
+                }
+            }
+        }
+    }
+
+    fn ensure_fingerprint_cached(&self, path: &Path) {
+        let key = normalize_path_key(path);
+        if key.is_empty() {
+            return;
+        }
+        let already = self
+            .inner
+            .fingerprints
+            .read()
+            .map(|fp| fp.by_path.contains_key(&key))
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        if let Some(sig) = etw_guard::build_sig_for_file(path)
+            && let Ok(mut fp) = self.inner.fingerprints.write()
+        {
+            fp.upsert(sig);
+        }
+    }
+
+    fn refresh_fingerprint_for_path(&self, path: &Path) {
+        if let Some(sig) = etw_guard::build_sig_for_file(path)
+            && let Ok(mut fp) = self.inner.fingerprints.write()
+        {
+            fp.upsert(sig);
+        }
+    }
+
+    fn remove_fingerprint_for_path(&self, path: &Path) {
+        if let Ok(mut fp) = self.inner.fingerprints.write() {
+            fp.remove_path(path);
+        }
     }
 
     fn reblock_if_disposal_failed(&self, path: &Path) {
@@ -848,8 +1170,13 @@ impl GuardEngine {
         let protect_active =
             self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
         if protect_active && cfg.find_whitelist_entry(path).is_none() {
+            self.ensure_fingerprint_cached(path);
             let _guard = SelfAclGuard::for_path(&self.inner, path, SELF_ACL_COOLDOWN);
-            let _ = acl::ensure_file_blocked(path, cfg.dir_inherit_acl);
+            let _ = acl::ensure_file_blocked_with_read(
+                path,
+                cfg.dir_inherit_acl,
+                cfg.deny_read_on_executables,
+            );
         }
     }
 
@@ -935,6 +1262,7 @@ impl GuardEngine {
             format!("已恢复隔离文件 (SHA-256: {})", record.sha256),
         ));
 
+        self.clear_disposal_suppression(&restored_path);
         self.handle_watcher_file_event(&restored_path, false);
         Ok(record)
     }
@@ -954,8 +1282,7 @@ impl GuardEngine {
         if !path.is_file() {
             return Err(format!("文件不存在: {}", path.display()));
         }
-        let sha256 = scanner::compute_sha256(path)
-            .map_err(|e| format!("计算文件 SHA-256 失败: {}", e))?;
+        let sha256 = self.compute_sha256_allowing_temporary_read_unlock(path)?;
         let cfg_snapshot = self.get_config();
         let wp = discovery::resolve_wallpaper_for_file(path, &cfg_snapshot.watched_dirs);
         let entry = WhitelistEntry::new(path, &sha256, wp.id, wp.title, note);
@@ -975,6 +1302,7 @@ impl GuardEngine {
             let _guard = SelfAclGuard::for_path(&self.inner, path, SELF_ACL_COOLDOWN);
             acl::apply_file_allow(path)?;
         }
+        self.remove_fingerprint_for_path(path);
         self.sync_etw_policy();
 
         let key = normalize_path_key(path);
@@ -1027,11 +1355,16 @@ impl GuardEngine {
 
         self.sync_etw_policy();
 
-        let protect_active = self.inner.protection_running.load(Ordering::SeqCst)
-            || self.get_config().realtime_protection;
+        let cfg = self.get_config();
+        let protect_active =
+            self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
         if path.exists() {
+            self.ensure_fingerprint_cached(path);
             let _guard = SelfAclGuard::for_path(&self.inner, path, SELF_ACL_COOLDOWN);
             acl::revoke_file_allow(path, protect_active)?;
+            if protect_active && cfg.deny_read_on_executables {
+                acl::ensure_file_blocked_with_read(path, cfg.dir_inherit_acl, true)?;
+            }
         }
 
         let blocked = if path.exists() {
@@ -1088,9 +1421,10 @@ impl GuardEngine {
     fn refresh_runtime_monitors(&self) -> Result<(), String> {
         self.stop_runtime_monitors();
 
-        // Attempt to enable SeDebugPrivilege when running elevated so process query/termination works
-        // across elevated/protected targets; non-admin gracefully returns Ok(false).
+        // Attempt to enable SeDebugPrivilege and SeBackupPrivilege/SeRestorePrivilege when running
+        // elevated; non-admin invocations degrade cleanly (`Ok(false)` / `false`).
         let _ = etw_guard::try_enable_se_debug_privilege();
+        let _ = acl::enable_backup_restore_privileges();
 
         let cfg = self.get_config();
         let watched_paths: Vec<PathBuf> = cfg
@@ -1123,9 +1457,10 @@ impl GuardEngine {
             for wl in &cfg.whitelist {
                 let p = PathBuf::from(&wl.path);
                 if p.is_file() {
-                    if let Ok(actual) = scanner::compute_sha256(&p)
+                    if let Ok(actual) = self.compute_sha256_allowing_temporary_read_unlock(&p)
                         && actual.eq_ignore_ascii_case(&wl.sha256)
-                        && acl::is_file_execute_blocked(&p).unwrap_or(true)
+                        && (acl::is_file_execute_blocked(&p).unwrap_or(true)
+                            || acl::is_file_read_blocked(&p).unwrap_or(false))
                     {
                         let _ = acl::apply_file_allow(&p);
                     }
@@ -1186,9 +1521,21 @@ impl GuardEngine {
                 engine.handle_etw_event(ev);
             });
 
-            let _ = etw_guard::scan_running_processes(&policy, &cb);
+            let fp_snap = self.inner.fingerprints.read().ok().map(|g| g.clone());
+            let _ = etw_guard::scan_running_processes_with_fingerprints(
+                &policy,
+                fp_snap.as_ref(),
+                &cb,
+            );
+            if policy.hollowing_guard_enabled {
+                let _ = etw_guard::scan_running_hollowing(&policy, fp_snap.as_ref(), &cb);
+            }
 
-            match EtwGuard::start(policy.clone(), Arc::clone(&cb)) {
+            match EtwGuard::start_with_fingerprints(
+                policy.clone(),
+                Arc::clone(&self.inner.fingerprints),
+                Arc::clone(&cb),
+            ) {
                 Ok(guard) => {
                     if let Ok(mut e_guard) = self.inner.etw.lock() {
                         *e_guard = Some(guard);
@@ -1290,9 +1637,25 @@ impl GuardEngine {
             {
                 continue;
             }
-            if matches!(acl::is_file_execute_blocked(&item.path), Ok(false)) {
+            if matches!(acl::is_file_execute_blocked(&item.path), Ok(false))
+                || (cfg.deny_read_on_executables
+                    && matches!(acl::is_file_read_blocked(&item.path), Ok(false)))
+            {
                 self.heal_file_acl(&mut item, "AclPatrol");
             }
+        }
+
+        if cfg.etw_enabled && cfg.hollowing_guard_enabled && !stop_flag.load(Ordering::SeqCst) {
+            let policy = GuardPolicy::from_config(&cfg);
+            let fp_snap = self.inner.fingerprints.read().ok().map(|g| g.clone());
+            let weak_for_cb = Arc::downgrade(&self.inner);
+            let cb: etw_guard::EventCallback = Arc::new(move |ev| {
+                if let Some(inner) = weak_for_cb.upgrade() {
+                    let engine = GuardEngine { inner };
+                    engine.handle_etw_event(ev);
+                }
+            });
+            let _ = etw_guard::scan_running_hollowing(&policy, fp_snap.as_ref(), &cb);
         }
     }
 
@@ -1317,7 +1680,15 @@ impl GuardEngine {
                         .map(|c| c.clone())
                         .unwrap_or_default();
                     let policy = GuardPolicy::from_config(&cfg);
-                    let _ = etw_guard::scan_running_processes(&policy, &cb);
+                    let fp_snap = inner.fingerprints.read().ok().map(|g| g.clone());
+                    let _ = etw_guard::scan_running_processes_with_fingerprints(
+                        &policy,
+                        fp_snap.as_ref(),
+                        &cb,
+                    );
+                    if policy.hollowing_guard_enabled {
+                        let _ = etw_guard::scan_running_hollowing(&policy, fp_snap.as_ref(), &cb);
+                    }
                 }
             })
             .ok();
@@ -1380,7 +1751,18 @@ impl GuardEngine {
                 old_sha256,
                 new_sha256,
             } => {
-                self.handle_tampered_whitelist_record("ETW", Path::new(path), old_sha256, new_sha256);
+                let target_p = Path::new(path);
+                let cfg = self.get_config();
+                self.refresh_fingerprint_for_path(target_p);
+                {
+                    let _guard = SelfAclGuard::for_path(&self.inner, target_p, SELF_ACL_COOLDOWN);
+                    let _ = acl::ensure_file_blocked_with_read(
+                        target_p,
+                        false,
+                        cfg.deny_read_on_executables,
+                    );
+                }
+                self.handle_tampered_whitelist_record("ETW", target_p, old_sha256, new_sha256);
                 return;
             }
             _ => {}
@@ -1400,9 +1782,14 @@ impl GuardEngine {
                 && !new_sha.is_empty()
                 && !wl.sha256.eq_ignore_ascii_case(&new_sha)
             {
+                self.refresh_fingerprint_for_path(path);
                 {
                     let _guard = SelfAclGuard::for_path(&self.inner, path, SELF_ACL_COOLDOWN);
-                    let _ = acl::apply_file_block(path);
+                    let _ = acl::ensure_file_blocked_with_read(
+                        path,
+                        false,
+                        cfg.deny_read_on_executables,
+                    );
                 }
                 let old_sha = wl.sha256.clone();
                 self.handle_tampered_whitelist_record("Watcher", path, &old_sha, &new_sha);
@@ -1448,7 +1835,41 @@ impl GuardEngine {
         }
 
         // 2. Normal executable / disguised PE / script scan
+        let path_key = normalize_path_key(path);
+        let existing_by_path = self
+            .get_items()
+            .into_iter()
+            .find(|old| normalize_path_key(&old.path) == path_key);
+
+        if !is_rename_new && existing_by_path.is_none() && self.is_global_acl_active() {
+            return;
+        }
+
         let Some(mut item) = scanner::scan_single_file(path, &cfg.watched_dirs, &cfg) else {
+            // Non-admin processes cannot read DisguisedPe MZ/PE headers once FILE_READ_DATA is denied;
+            // keep existing tracked item/fingerprint and run self-heal checks instead of removing it.
+            let read_locked_on_disk = path.is_file()
+                && (acl::is_file_read_blocked(path).unwrap_or(false)
+                    || matches!(
+                        scanner::open_file_for_read(path),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+                    ));
+            if read_locked_on_disk && let Some(mut tracked) = existing_by_path {
+                if cfg.find_whitelist_entry(path).is_none() {
+                    self.ensure_fingerprint_cached(path);
+                    let protect_active = self.inner.protection_running.load(Ordering::SeqCst)
+                        || cfg.realtime_protection;
+                    if protect_active
+                        && !self.is_path_acl_suppressed(path)
+                        && (matches!(acl::is_file_execute_blocked(path), Ok(false))
+                            || (cfg.deny_read_on_executables
+                                && matches!(acl::is_file_read_blocked(path), Ok(false))))
+                    {
+                        self.heal_file_acl(&mut tracked, "Watcher");
+                    }
+                }
+                return;
+            }
             // If file used to be in detected list and was overwritten with non-PE harmless content, remove.
             self.handle_watcher_removed(path);
             return;
@@ -1458,19 +1879,28 @@ impl GuardEngine {
             return;
         }
 
+        if let Some(ref old) = existing_by_path {
+            preserve_read_locked_item_metadata(&mut item, old, &cfg);
+        }
+
         let protect_active = self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
         let suppressed = self.is_path_acl_suppressed(&item.path);
-        let existing_same = self.get_items().into_iter().find(|old| {
-            normalize_path_key(&old.path) == normalize_path_key(&item.path)
-                && old.sha256 == item.sha256
-                && old.size_bytes == item.size_bytes
+        let existing_same = existing_by_path.filter(|old| {
+            old.size_bytes == item.size_bytes
+                && (old.sha256 == item.sha256
+                    || ((old.sha256.is_empty() || item.sha256.is_empty())
+                        && old.modified_epoch_secs == item.modified_epoch_secs))
         });
 
         if item.status == ItemStatus::Allowed {
-            if !suppressed && acl::is_file_execute_blocked(&item.path).unwrap_or(true) {
+            if !suppressed
+                && (acl::is_file_execute_blocked(&item.path).unwrap_or(true)
+                    || acl::is_file_read_blocked(&item.path).unwrap_or(false))
+            {
                 let _guard = SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
                 let _ = acl::apply_file_allow(&item.path);
             }
+            self.remove_fingerprint_for_path(&item.path);
             item.acl_blocked = false;
             self.upsert_item(item.clone());
             if existing_same.is_none() || is_rename_new {
@@ -1493,24 +1923,43 @@ impl GuardEngine {
         }
 
         let was_previously_blocked = existing_same.as_ref().is_some_and(|old| old.acl_blocked);
+        let exec_missing = matches!(acl::is_file_execute_blocked(&item.path), Ok(false));
+        let read_missing = cfg.deny_read_on_executables
+            && matches!(acl::is_file_read_blocked(&item.path), Ok(false));
         if !suppressed
             && protect_active
             && !is_rename_new
             && was_previously_blocked
             && cfg.find_whitelist_entry(&item.path).is_none()
-            && matches!(acl::is_file_execute_blocked(&item.path), Ok(false))
+            && (exec_missing || read_missing)
         {
             self.heal_file_acl(&mut item, "Watcher");
             return;
         }
 
+        if existing_same.is_none() || is_rename_new {
+            self.refresh_fingerprint_for_path(&item.path);
+        } else {
+            self.ensure_fingerprint_cached(&item.path);
+        }
+
         let mut newly_blocked = false;
+        let mut read_locked_now = false;
         if protect_active {
+            let had_read_lock = cfg.deny_read_on_executables
+                && acl::is_file_read_blocked(&item.path).unwrap_or(false);
             let _guard = SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
-            if let Ok(outcome) = acl::ensure_file_blocked(&item.path, cfg.dir_inherit_acl) {
+            if let Ok(outcome) = acl::ensure_file_blocked_with_read(
+                &item.path,
+                cfg.dir_inherit_acl,
+                cfg.deny_read_on_executables,
+            ) {
                 newly_blocked = existing_same.is_none()
                     || is_rename_new
                     || matches!(outcome, acl::AclBlockOutcome::AppliedExplicitBlock);
+                read_locked_now = cfg.deny_read_on_executables
+                    && !had_read_lock
+                    && acl::is_file_read_blocked(&item.path).unwrap_or(false);
             }
         }
 
@@ -1537,6 +1986,17 @@ impl GuardEngine {
                     format!("类别: {} | SHA-256: {}", item.category.label(), item.sha256),
                 ));
             }
+            if read_locked_now {
+                self.append_log(BlockLogEntry::new(
+                    "Watcher",
+                    BlockAction::ReadLockApplied.label(),
+                    normalize_path_display(&item.path),
+                    "",
+                    0,
+                    "",
+                    "已对新增未放行目标施加 FILE_READ_DATA 防拷贝锁",
+                ));
+            }
             self.emit_event(GuardEvent::ItemDetected {
                 item,
                 newly_blocked,
@@ -1545,6 +2005,7 @@ impl GuardEngine {
     }
 
     fn handle_watcher_removed(&self, path: &Path) {
+        self.remove_fingerprint_for_path(path);
         let key = normalize_path_key(path);
         let removed = if let Ok(mut items) = self.inner.items.write() {
             let before = items.len();
@@ -1565,41 +2026,70 @@ impl GuardEngine {
             return;
         }
         let cfg = self.get_config();
+        let prev_items_map: HashMap<String, DetectedItem> = self
+            .get_items()
+            .into_iter()
+            .map(|i| (normalize_path_key(&i.path), i))
+            .collect();
         let scanned = scan_subtree_with_watched_dirs(dir, &cfg);
         let protect_active = self.inner.protection_running.load(Ordering::SeqCst) || cfg.realtime_protection;
 
         for mut item in scanned {
+            let item_key = normalize_path_key(&item.path);
+            let prev = prev_items_map.get(&item_key);
+            if let Some(old) = prev {
+                preserve_read_locked_item_metadata(&mut item, old, &cfg);
+            }
             if !cfg.include_dlls && item.category.is_dll_like() && item.status != ItemStatus::Tampered {
                 continue;
             }
-            let already_tracked = self.get_items().into_iter().any(|old| {
-                normalize_path_key(&old.path) == normalize_path_key(&item.path)
-                    && old.sha256 == item.sha256
+            let already_tracked = prev.is_some_and(|old| {
+                old.size_bytes == item.size_bytes
+                    && (old.sha256 == item.sha256
+                        || ((old.sha256.is_empty() || item.sha256.is_empty())
+                            && old.modified_epoch_secs == item.modified_epoch_secs))
             });
             if item.status == ItemStatus::Allowed {
-                if acl::is_file_execute_blocked(&item.path).unwrap_or(true) {
+                if acl::is_file_execute_blocked(&item.path).unwrap_or(true)
+                    || acl::is_file_read_blocked(&item.path).unwrap_or(false)
+                {
                     let _guard =
                         SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
                     let _ = acl::apply_file_allow(&item.path);
                 }
+                self.remove_fingerprint_for_path(&item.path);
                 item.acl_blocked = false;
             } else if item.status == ItemStatus::Tampered {
                 let expected = cfg
                     .find_whitelist_entry(&item.path)
                     .map(|e| e.sha256.clone())
                     .unwrap_or_default();
+                self.refresh_fingerprint_for_path(&item.path);
                 {
                     let _guard =
                         SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
-                    let _ = acl::apply_file_block(&item.path);
+                    let _ = acl::ensure_file_blocked_with_read(
+                        &item.path,
+                        false,
+                        cfg.deny_read_on_executables,
+                    );
                 }
                 item.acl_blocked = true;
                 self.handle_tampered_whitelist_record("Watcher", &item.path, &expected, &item.sha256);
             } else if protect_active {
+                if !already_tracked {
+                    self.refresh_fingerprint_for_path(&item.path);
+                } else {
+                    self.ensure_fingerprint_cached(&item.path);
+                }
                 {
                     let _guard =
                         SelfAclGuard::for_path(&self.inner, &item.path, SELF_ACL_COOLDOWN);
-                    let _ = acl::ensure_file_blocked(&item.path, cfg.dir_inherit_acl);
+                    let _ = acl::ensure_file_blocked_with_read(
+                        &item.path,
+                        cfg.dir_inherit_acl,
+                        cfg.deny_read_on_executables,
+                    );
                 }
                 item.acl_blocked = acl::is_file_execute_blocked(&item.path).unwrap_or(true);
                 if item.acl_blocked {
@@ -1685,9 +2175,18 @@ impl GuardEngine {
                             && item.status != ItemStatus::Allowed
                             && cfg.find_whitelist_entry(&item.path).is_none()
                             && item.path.is_file()
-                            && matches!(acl::is_file_execute_blocked(&item.path), Ok(false))
+                            && (matches!(acl::is_file_execute_blocked(&item.path), Ok(false))
+                                || (cfg.deny_read_on_executables
+                                    && matches!(acl::is_file_read_blocked(&item.path), Ok(false))))
                         {
-                            if acl::apply_file_block(&item.path).is_ok() {
+                            self.ensure_fingerprint_cached(&item.path);
+                            if acl::ensure_file_blocked_with_read(
+                                &item.path,
+                                true,
+                                cfg.deny_read_on_executables,
+                            )
+                            .is_ok()
+                            {
                                 item.acl_blocked =
                                     acl::is_file_execute_blocked(&item.path).unwrap_or(true);
                                 if item.acl_blocked && item.status != ItemStatus::Tampered {
@@ -1732,7 +2231,7 @@ impl GuardEngine {
 
     fn heal_file_acl(&self, item: &mut DetectedItem, source: &str) {
         let path = item.path.clone();
-        let heal_result: Option<(bool, String)> = {
+        let heal_result: Option<(&'static str, bool, String)> = {
             let Ok(_heal_lock) = self.inner.acl_heal_lock.lock() else {
                 return;
             };
@@ -1746,33 +2245,58 @@ impl GuardEngine {
             if !cfg.realtime_protection || cfg.find_whitelist_entry(&path).is_some() {
                 return;
             }
-            if !matches!(acl::is_file_execute_blocked(&path), Ok(false)) {
+            let exec_missing = matches!(acl::is_file_execute_blocked(&path), Ok(false));
+            let read_missing = cfg.deny_read_on_executables
+                && matches!(acl::is_file_read_blocked(&path), Ok(false));
+            if !exec_missing && !read_missing {
                 return;
             }
 
+            let action_label = if !exec_missing && read_missing {
+                BlockAction::ReadLockHealed.label()
+            } else {
+                BlockAction::AclTamperedHealed.label()
+            };
+
+            self.ensure_fingerprint_cached(&path);
             let _guard = SelfAclGuard::for_path(&self.inner, &path, SELF_ACL_COOLDOWN);
-            match acl::apply_file_block(&path) {
-                Ok(()) => {
-                    let blocked = acl::is_file_execute_blocked(&path).unwrap_or(false);
-                    let details = if blocked {
-                        "检测到保护文件 Deny FILE_EXECUTE ACL 被剥离，已自动自愈重锁".to_string()
-                    } else {
-                        "检测到保护文件 ACL 被篡改，尝试重锁后校验仍未生效".to_string()
+            match acl::ensure_file_blocked_with_read(
+                &path,
+                cfg.dir_inherit_acl,
+                cfg.deny_read_on_executables,
+            ) {
+                Ok(_) => {
+                    let exec_ok = acl::is_file_execute_blocked(&path).unwrap_or(false);
+                    let read_ok = !cfg.deny_read_on_executables
+                        || acl::is_file_read_blocked(&path).unwrap_or(false);
+                    let restored = exec_ok && read_ok;
+                    let details = match (restored, !exec_missing && read_missing) {
+                        (true, true) => {
+                            "检测到保护文件 Deny FILE_READ_DATA 锁读 ACL 被剥离，已自动自愈重锁"
+                                .to_string()
+                        }
+                        (true, false) => {
+                            "检测到保护文件 Deny FILE_EXECUTE ACL 被剥离，已自动自愈重锁"
+                                .to_string()
+                        }
+                        (false, _) => "检测到保护文件 ACL 被篡改，尝试重锁后校验仍未生效".to_string(),
                     };
-                    Some((blocked, details))
+                    Some((action_label, restored, details))
                 }
                 Err(err) => Some((
+                    action_label,
                     false,
                     format!("检测到保护文件 ACL 被篡改，自动重锁失败: {}", err),
                 )),
             }
         };
 
-        if let Some((restored, details)) = heal_result {
-            item.acl_blocked = restored;
-            if restored && item.status != ItemStatus::Tampered {
+        if let Some((action_label, restored, details)) = heal_result {
+            let exec_blocked = acl::is_file_execute_blocked(&path).unwrap_or(restored);
+            item.acl_blocked = exec_blocked;
+            if exec_blocked && item.status != ItemStatus::Tampered {
                 item.status = ItemStatus::Blocked;
-            } else if !restored && item.status == ItemStatus::Blocked {
+            } else if !exec_blocked && item.status == ItemStatus::Blocked {
                 item.status = ItemStatus::Detected;
             }
             self.upsert_item(item.clone());
@@ -1780,7 +2304,7 @@ impl GuardEngine {
             let disp = normalize_path_display(&path);
             self.append_log(BlockLogEntry::new(
                 source,
-                "ACL防篡改修复",
+                action_label,
                 &disp,
                 "",
                 0,
@@ -1835,6 +2359,7 @@ impl GuardEngine {
     }
 
     fn remove_item_and_whitelist(&self, path: &Path, action_label: &str) {
+        self.remove_fingerprint_for_path(path);
         let key = normalize_path_key(path);
         if let Ok(mut items) = self.inner.items.write() {
             items.retain(|i| normalize_path_key(&i.path) != key);
@@ -1943,6 +2468,45 @@ fn scan_subtree_with_watched_dirs(dir: &Path, cfg: &AppConfig) -> Vec<DetectedIt
     items
 }
 
+fn preserve_read_locked_item_metadata(
+    item: &mut DetectedItem,
+    prev: &DetectedItem,
+    cfg: &AppConfig,
+) {
+    if item.sha256.is_empty()
+        && item.size_bytes == prev.size_bytes
+        && item.modified_epoch_secs == prev.modified_epoch_secs
+        && acl::is_file_read_blocked(&item.path).unwrap_or(false)
+    {
+        item.sha256 = prev.sha256.clone();
+        if matches!(item.signature, crate::config::SignatureStatus::Unknown) {
+            item.signature = prev.signature.clone();
+        }
+        if let Some(wl) = cfg.find_whitelist_entry(&item.path)
+            && !item.sha256.is_empty()
+            && wl.sha256.eq_ignore_ascii_case(&item.sha256)
+        {
+            item.status = ItemStatus::Allowed;
+        }
+    }
+}
+
+fn build_or_preserve_sig(
+    item: &DetectedItem,
+    prev_fp: Option<&TrackedFileSig>,
+) -> Option<TrackedFileSig> {
+    if let Some(sig) = etw_guard::build_sig_for_file(&item.path) {
+        return Some(sig);
+    }
+    if acl::is_file_read_blocked(&item.path).unwrap_or(false)
+        && let Some(sig) = prev_fp
+        && sig.file_size == item.size_bytes
+    {
+        return Some(sig.clone());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,6 +2552,9 @@ mod tests {
         engine
             .update_preferences(Some(true), Some(false), Some(false), Some(false), Some(true))
             .unwrap();
+        // Exercise exec-only mode here so direct fs::read/compute_sha256 works without SeBackupPrivilege;
+        // deny_read_on_executables = true is dedicatedly covered in test_engine_deny_read_lock_and_self_heal_and_fingerprints.
+        engine.set_deny_read_on_executables(false).unwrap();
         engine.add_watched_dir(&watched).unwrap();
         engine.start_protection().unwrap();
 
@@ -2122,7 +2689,9 @@ mod tests {
         );
 
         // 1b. R5.3c attack on fresh inherited file: grant explicit non-Everyone Allow (leaving inherited
-        // Everyone Deny untouched) -> must self-heal by writing explicit index-0 Everyone Deny + emit AclTampered
+        // Everyone Deny untouched) -> switch to inherit-only mode so file carries inherited Deny only,
+        // then confirm explicit non-Everyone Allow triggers self-heal by inserting explicit index-0 Deny.
+        engine.set_deny_read_on_executables(false).unwrap();
         let fresh_inherited = wp.join("fresh_inherited.exe");
         fs::write(&fresh_inherited, &pe).unwrap();
         thread::sleep(Duration::from_millis(200));
@@ -2301,6 +2870,260 @@ mod tests {
                 "new exe in single-file mode must fail kernel execution check"
             );
         }
+
+        engine.pause_protection(true).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_engine_deny_read_lock_and_self_heal_and_fingerprints() {
+        let base = std::env::temp_dir().join(format!(
+            "we_exec_guard_v11_readlock_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let watched = base.join("431960");
+        let wp = watched.join("400001");
+        fs::create_dir_all(&wp).unwrap();
+        let proj = wp.join("project.json");
+        fs::write(&proj, r#"{"title":"v1.1 ReadLock","type":"application"}"#).unwrap();
+
+        let payload_exe = wp.join("locked_payload.exe");
+        let mut pe = vec![0u8; 0x400];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        fs::write(&payload_exe, &pe).unwrap();
+
+        let storage = StoragePaths {
+            config_file: base.join("data").join("config.json"),
+            block_log_file: base.join("data").join("block_log.json"),
+            quarantine_dir: base.join("data").join("Quarantine"),
+            quarantine_manifest: base.join("data").join("Quarantine").join("manifest.json"),
+        };
+
+        let engine = GuardEngine::with_storage(storage);
+        let _ = engine.is_backup_privilege_enabled();
+        engine
+            .update_preferences(Some(true), Some(false), Some(false), Some(false), Some(true))
+            .unwrap();
+        engine.set_hash_chase_enabled(true).unwrap();
+        engine.set_hollowing_guard_enabled(true).unwrap();
+        engine.add_watched_dir(&watched).unwrap();
+        engine.start_protection().unwrap();
+        assert!(engine.is_hollowing_guard_active());
+
+        let items = engine.scan_all();
+        assert_eq!(items.len(), 1);
+        assert!(acl::is_file_execute_blocked(&payload_exe).unwrap());
+        assert!(acl::is_file_read_blocked(&payload_exe).unwrap());
+        // Media/config assets and directories must NEVER be read-locked!
+        assert!(!acl::is_file_read_blocked(&proj).unwrap());
+        assert!(!acl::is_file_read_blocked(&watched).unwrap());
+        assert!(fs::read_to_string(&proj).is_ok());
+
+        // Plain user read (copy attempt) must fail with PermissionDenied while read lock holds
+        let read_err = fs::read(&payload_exe).expect_err("fs::read on locked exe must be denied");
+        assert_eq!(read_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Fingerprint was captured BEFORE read lock took effect
+        let fp_count = engine
+            .inner
+            .fingerprints
+            .read()
+            .unwrap()
+            .by_path
+            .len();
+        assert_eq!(fp_count, 1);
+
+        thread::sleep(Duration::from_millis(120));
+        let _ = engine.drain_events();
+
+        // Simulate stripping Everyone Deny via icacls -> Watcher/AclPatrol heals both exec & read
+        let _ = std::process::Command::new("icacls")
+            .arg(&payload_exe)
+            .args(["/remove:d", "*S-1-1-0"])
+            .status()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if acl::is_file_read_blocked(&payload_exe).unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            acl::is_file_read_blocked(&payload_exe).unwrap(),
+            "stripped FILE_READ_DATA lock must self-heal"
+        );
+        assert!(
+            engine
+                .get_block_logs()
+                .iter()
+                .any(|l| l.action == BlockAction::ReadLockHealed.label()),
+            "expected ReadLockHealed log entry after stripping explicit lock under dir_inherit_acl"
+        );
+
+        // Whitelist allow must strip FILE_READ_DATA deny & fingerprint even without SeBackupPrivilege
+        engine.allow_item(&payload_exe, "trusted v1.1").unwrap();
+        assert!(!acl::is_file_execute_blocked(&payload_exe).unwrap());
+        assert!(!acl::is_file_read_blocked(&payload_exe).unwrap());
+        assert!(fs::read(&payload_exe).is_ok());
+        assert!(engine.inner.fingerprints.read().unwrap().is_empty());
+
+        // Revoke allow must restore FILE_READ_DATA deny & fingerprint
+        engine.revoke_allow(&payload_exe).unwrap();
+        assert!(acl::is_file_execute_blocked(&payload_exe).unwrap());
+        assert!(acl::is_file_read_blocked(&payload_exe).unwrap());
+        assert_eq!(engine.inner.fingerprints.read().unwrap().by_path.len(), 1);
+
+        // Quarantine must clear FILE_READ_DATA cleanly and succeed even non-admin
+        let qrec = engine.quarantine_item(&payload_exe, "v1.1 quarantine").unwrap();
+        assert!(!payload_exe.exists());
+        assert!(engine.inner.fingerprints.read().unwrap().is_empty());
+
+        engine.restore_quarantined_item(&qrec.id).unwrap();
+        assert!(payload_exe.exists());
+        assert!(acl::is_file_read_blocked(&payload_exe).unwrap());
+
+        engine.pause_protection(true).unwrap();
+        assert!(!acl::is_file_execute_blocked(&payload_exe).unwrap());
+        assert!(!acl::is_file_read_blocked(&payload_exe).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_engine_rescan_preserves_read_locked_disguised_pe_and_fingerprints() {
+        let base = std::env::temp_dir().join(format!(
+            "we_exec_guard_r61d_rescan_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let watched = base.join("431960");
+        let wp = watched.join("500001");
+        let staging = base.join("staging");
+        fs::create_dir_all(&wp).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            wp.join("project.json"),
+            r#"{"title":"R6.1d Rescan","type":"application"}"#,
+        )
+        .unwrap();
+        let normal_jpg = wp.join("cover.jpg");
+        fs::write(&normal_jpg, b"\xFF\xD8\xFF\xE0NOT_A_PE_IMAGE").unwrap();
+
+        let mut pe = vec![0u8; 0x400];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        let off = 0x80usize;
+        pe[off..off + 4].copy_from_slice(b"PE\0\0");
+        pe[off + 4..off + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes());
+        pe[off + 8..off + 12].copy_from_slice(&0x6500_2026u32.to_le_bytes());
+        pe[off + 20..off + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = off + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x10000u32.to_le_bytes());
+        let sec = opt + 0xF0;
+        pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        pe[0x200..0x300].fill(0xAA);
+
+        let locked_exe = wp.join("locked_sample.exe");
+        fs::write(&locked_exe, &pe).unwrap();
+
+        let mut pe_disguised = pe.clone();
+        pe_disguised[0x200..0x300].fill(0xBB);
+        let disguised_jpg = wp.join("disguised_pe.jpg");
+        fs::write(&disguised_jpg, &pe_disguised).unwrap();
+
+        let escaped_exe = staging.join("escaped_sample.exe");
+        fs::write(&escaped_exe, &pe).unwrap();
+
+        let storage = StoragePaths {
+            config_file: base.join("data").join("config.json"),
+            block_log_file: base.join("data").join("block_log.json"),
+            quarantine_dir: base.join("data").join("Quarantine"),
+            quarantine_manifest: base.join("data").join("Quarantine").join("manifest.json"),
+        };
+
+        let engine = GuardEngine::with_storage(storage);
+        engine
+            .update_preferences(Some(true), Some(false), Some(false), Some(false), Some(true))
+            .unwrap();
+        engine.set_deny_read_on_executables(true).unwrap();
+        engine.set_hash_chase_enabled(true).unwrap();
+        engine.add_watched_dir(&watched).unwrap();
+        engine.start_protection().unwrap();
+
+        // 1st scan_all: captures both locked_sample.exe and disguised_pe.jpg and locks them.
+        let items1 = engine.scan_all();
+        assert_eq!(items1.len(), 2);
+        assert!(acl::is_file_read_blocked(&locked_exe).unwrap());
+        assert!(acl::is_file_read_blocked(&disguised_jpg).unwrap());
+        assert!(!acl::is_file_read_blocked(&normal_jpg).unwrap());
+        let expected_exe_sha = items1
+            .iter()
+            .find(|i| normalize_path_key(&i.path) == normalize_path_key(&locked_exe))
+            .unwrap()
+            .sha256
+            .clone();
+        let expected_disguised_sha = items1
+            .iter()
+            .find(|i| normalize_path_key(&i.path) == normalize_path_key(&disguised_jpg))
+            .unwrap()
+            .sha256
+            .clone();
+        assert!(!expected_exe_sha.is_empty());
+        assert!(!expected_disguised_sha.is_empty());
+        assert_eq!(engine.inner.fingerprints.read().unwrap().by_path.len(), 2);
+
+        // 2nd scan_all while files are already read-locked (even without SeBackupPrivilege):
+        // must preserve DisguisedPe item, sha256 metadata, AND TrackedFingerprints.
+        let items2 = engine.scan_all();
+        assert_eq!(
+            items2.len(),
+            2,
+            "second scan_all must not drop read-locked disguised PE"
+        );
+        let exe2 = items2
+            .iter()
+            .find(|i| normalize_path_key(&i.path) == normalize_path_key(&locked_exe))
+            .expect("locked_sample.exe must remain in items");
+        assert_eq!(exe2.sha256, expected_exe_sha);
+        let disj2 = items2
+            .iter()
+            .find(|i| normalize_path_key(&i.path) == normalize_path_key(&disguised_jpg))
+            .expect("disguised_pe.jpg must remain in items");
+        assert_eq!(disj2.category, FileCategory::DisguisedPe);
+        assert_eq!(disj2.sha256, expected_disguised_sha);
+        assert_eq!(engine.inner.fingerprints.read().unwrap().by_path.len(), 2);
+
+        // Watcher security/modified echo on read-locked DisguisedPe must NOT delete tracked item/fingerprint.
+        engine.handle_watcher_file_event(&disguised_jpg, false);
+        assert_eq!(engine.get_items().len(), 2);
+        assert_eq!(engine.inner.fingerprints.read().unwrap().by_path.len(), 2);
+
+        // Hash chase on escaped copy outside watched dir must STILL work after 2nd scan_all.
+        let fps_snap = engine.inner.fingerprints.read().unwrap().clone();
+        let chased = etw_guard::evaluate_escaped_copy_decision(
+            7777,
+            &escaped_exe.to_string_lossy(),
+            None,
+            &engine.get_config().watched_dirs,
+            &fps_snap,
+        );
+        assert!(chased.is_some(), "escaped-copy hash chase must remain active after rescan");
 
         engine.pause_protection(true).unwrap();
         let _ = fs::remove_dir_all(&base);

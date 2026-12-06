@@ -325,6 +325,78 @@ pub struct QuarantineRecord {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockAction {
+    /// Terminated a process whose image resides in a monitored directory
+    ProcessTerminated,
+    /// Terminated a script/proxy host referencing a monitored target
+    ScriptHostTerminated,
+    /// Terminated an ACL tamper tool/command targeting a monitored path
+    AclTamperCommandBlocked,
+    /// Applied NTFS Deny FILE_EXECUTE to a detected file
+    FileAclBlocked,
+    /// Applied file-level Deny FILE_READ_DATA + FILE_EXECUTE lock
+    ReadLockApplied,
+    /// Healed tampered file-level read lock (Deny FILE_READ_DATA)
+    ReadLockHealed,
+    /// Healed tampered directory/file execution Deny ACL
+    AclTamperedHealed,
+    /// Invalidated whitelist and re-locked due to SHA-256 mismatch
+    WhitelistTamperedRelocked,
+    /// Terminated an escaped/copied binary outside monitored directories matching tracked fingerprint
+    EscapedCopyBlocked,
+    /// Terminated a Process Hollowing / memory-injected host process
+    ProcessHollowingBlocked,
+    /// Moved file to Quarantine
+    Quarantined,
+    /// Deleted file via Recycle Bin or permanent delete
+    Deleted,
+}
+
+impl BlockAction {
+    /// Short Chinese action label suitable for `BlockLogEntry.action` and UI display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            BlockAction::ProcessTerminated => "已终止违规进程",
+            BlockAction::ScriptHostTerminated => "已拦截脚本宿主",
+            BlockAction::AclTamperCommandBlocked => "已拦截拆锁命令",
+            BlockAction::FileAclBlocked => "已施加拒绝执行 ACL",
+            BlockAction::ReadLockApplied => "已施加文件级锁读防拷贝",
+            BlockAction::ReadLockHealed => "文件级锁读自愈",
+            BlockAction::AclTamperedHealed => "ACL防篡改修复",
+            BlockAction::WhitelistTamperedRelocked => "白名单失效重锁",
+            BlockAction::EscapedCopyBlocked => "脱管副本拦截",
+            BlockAction::ProcessHollowingBlocked => "内存注入/进程镂空拦截",
+            BlockAction::Quarantined => "已隔离",
+            BlockAction::Deleted => "已删除",
+        }
+    }
+
+    /// Detailed Chinese description explaining the enforcement action.
+    pub fn description(&self) -> &'static str {
+        match self {
+            BlockAction::ProcessTerminated => "直接启动监控目录内未放行可执行文件，已强制终结进程",
+            BlockAction::ScriptHostTerminated => "脚本或代理宿主试图解析执行监控目录内目标，已强制终结进程",
+            BlockAction::AclTamperCommandBlocked => "检测到针对监控目录的权限拆锁命令，已强制终结进程",
+            BlockAction::FileAclBlocked => "已对未放行目标施加 NTFS Deny FILE_EXECUTE 内核阻断",
+            BlockAction::ReadLockApplied => "已对未放行可执行文件叠加 Deny FILE_READ_DATA 防止外拷与读取注入",
+            BlockAction::ReadLockHealed => "检测到文件级 Deny FILE_READ_DATA 锁读权限被移除，已自动自愈补回",
+            BlockAction::AclTamperedHealed => "检测到目录或文件 Deny FILE_EXECUTE 权限被移除或绕过，已自动重锁",
+            BlockAction::WhitelistTamperedRelocked => "已放行文件的 SHA-256 发生变化，已自动撤销白名单并重新上锁",
+            BlockAction::EscapedCopyBlocked => "监控目录外启动进程命中已追踪可执行文件指纹（含尾部追加字节变体），已强制终结",
+            BlockAction::ProcessHollowingBlocked => "检测到跨进程镂空注入（PEB 镜像基址被替换为 MEM_PRIVATE），已强制终结",
+            BlockAction::Quarantined => "已移动目标文件至隔离区并锁定执行权限",
+            BlockAction::Deleted => "已将目标文件移至回收站或彻底删除",
+        }
+    }
+}
+
+impl std::fmt::Display for BlockAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockLogEntry {
     pub id: String,
@@ -431,10 +503,20 @@ pub struct AppConfig {
     pub auto_discover_steam: bool,
     pub show_notifications: bool,
     pub minimize_to_tray_on_close: bool,
+    #[serde(default = "default_true")]
+    pub deny_read_on_executables: bool,
+    #[serde(default = "default_true")]
+    pub hash_chase_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hollowing_guard_enabled: bool,
     pub whitelist: Vec<WhitelistEntry>,
     #[serde(default = "default_max_log_entries")]
     pub max_log_entries: usize,
 }
+
+/// Alias kept for callers referencing `config::Config`.
+#[allow(dead_code)]
+pub type Config = AppConfig;
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -447,6 +529,9 @@ impl Default for AppConfig {
             auto_discover_steam: default_true(),
             show_notifications: default_true(),
             minimize_to_tray_on_close: default_true(),
+            deny_read_on_executables: default_true(),
+            hash_chase_enabled: default_true(),
+            hollowing_guard_enabled: default_true(),
             whitelist: Vec::new(),
             max_log_entries: default_max_log_entries(),
         }
@@ -730,5 +815,34 @@ mod tests {
         };
         let ev_json = serde_json::to_string(&ev).unwrap();
         assert!(ev_json.contains("AclTampered"));
+
+        // Verify v1.0.0 legacy config.json without v1.1.0 fields deserializes with true defaults
+        let legacy_json = r#"{
+            "watched_dirs": ["F:\\Steam\\431960"],
+            "realtime_protection": true,
+            "dir_inherit_acl": true,
+            "include_dlls": true,
+            "etw_enabled": true,
+            "auto_discover_steam": true,
+            "show_notifications": true,
+            "minimize_to_tray_on_close": true,
+            "whitelist": []
+        }"#;
+        let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_cfg.deny_read_on_executables);
+        assert!(legacy_cfg.hash_chase_enabled);
+        assert!(legacy_cfg.hollowing_guard_enabled);
+
+        for action in [
+            BlockAction::EscapedCopyBlocked,
+            BlockAction::ProcessHollowingBlocked,
+            BlockAction::ReadLockHealed,
+        ] {
+            let s = serde_json::to_string(&action).unwrap();
+            let decoded: BlockAction = serde_json::from_str(&s).unwrap();
+            assert_eq!(decoded, action);
+            assert!(!action.label().is_empty());
+            assert!(!action.description().is_empty());
+        }
     }
 }

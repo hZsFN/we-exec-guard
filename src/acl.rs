@@ -3,25 +3,29 @@ use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LUID, LocalFree, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_REVISION,
-    ACL_REVISION_DS, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
-    AddAccessDeniedAceEx, AddAce, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
-    GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeAcl, IsValidSid,
-    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, WinWorldSid,
+    ACL_REVISION_DS, ACL_SIZE_INFORMATION, AclSizeInformation, AdjustTokenPrivileges,
+    AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce, CreateWellKnownSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, INHERITED_ACE,
+    InitializeAcl, IsValidSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    SE_BACKUP_NAME, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, WinWorldSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_READONLY, FILE_EXECUTE, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    FILE_ATTRIBUTE_READONLY, FILE_EXECUTE, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_DATA,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
@@ -29,7 +33,62 @@ use windows::Win32::System::SystemServices::{
     ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
     ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{BOOL, PCWSTR};
+
+const GUARD_FILE_BLOCK_MASK: u32 = FILE_EXECUTE.0 | FILE_READ_DATA.0;
+
+static BACKUP_PRIV_ENABLED: AtomicBool = AtomicBool::new(false);
+
+fn enable_single_token_privilege(token: HANDLE, privilege_name: PCWSTR) -> bool {
+    let mut luid = LUID::default();
+    if unsafe { LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid) }.is_err() {
+        return false;
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    if unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }.is_err() {
+        return false;
+    }
+    unsafe { GetLastError() != ERROR_NOT_ALL_ASSIGNED }
+}
+
+/// Attempts to enable `SeBackupPrivilege` and `SeRestorePrivilege` so the guard can scan,
+/// hash, and quarantine files even when explicit `Everyone Deny FILE_READ_DATA` is active.
+///
+/// Gracefully returns `false` when running non-elevated without failing startup.
+pub fn enable_backup_restore_privileges() -> bool {
+    let mut token = HANDLE::default();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .is_err()
+    {
+        BACKUP_PRIV_ENABLED.store(false, Ordering::SeqCst);
+        return false;
+    }
+    let backup_ok = enable_single_token_privilege(token, SE_BACKUP_NAME);
+    let restore_ok = enable_single_token_privilege(token, SE_RESTORE_NAME);
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    BACKUP_PRIV_ENABLED.store(backup_ok, Ordering::SeqCst);
+    backup_ok && restore_ok
+}
+
+/// Returns `true` when `SeBackupPrivilege` was successfully enabled on this process token.
+pub fn is_backup_privilege_enabled() -> bool {
+    BACKUP_PRIV_ENABLED.load(Ordering::SeqCst)
+}
 
 /// Result of verifying/enforcing execution block ACL on a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +209,7 @@ unsafe fn is_guard_deny_ace(ace: *const ACE_HEADER, everyone_sid: PSID) -> bool 
     let Some(mask) = (unsafe { ace_mask(ace) }) else {
         return false;
     };
-    if mask != FILE_EXECUTE.0 {
+    if mask == 0 || (mask & !GUARD_FILE_BLOCK_MASK) != 0 {
         return false;
     }
     let Some(sid) = (unsafe { ace_sid_ptr(ace) }) else {
@@ -167,7 +226,7 @@ unsafe fn is_guard_allow_ace(ace: *const ACE_HEADER, everyone_sid: PSID) -> bool
     let Some(mask) = (unsafe { ace_mask(ace) }) else {
         return false;
     };
-    if mask != FILE_EXECUTE.0 {
+    if mask == 0 || (mask & !GUARD_FILE_BLOCK_MASK) != 0 {
         return false;
     }
     let Some(sid) = (unsafe { ace_sid_ptr(ace) }) else {
@@ -208,10 +267,12 @@ fn needs_ds_revision(ace_type: u8) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardAceUpdate {
-    /// Remove our explicit Everyone Deny/Allow FILE_EXECUTE ACEs (leaving other ACEs untouched).
+    /// Remove our explicit Everyone Deny/Allow FILE_EXECUTE|FILE_READ_DATA ACEs (leaving others intact).
     ClearAllGuardAces,
-    /// Ensure explicit Everyone Deny FILE_EXECUTE with specified ACE flags (removing any Allow).
-    SetDeny { flags: ACE_FLAGS },
+    /// Remove only explicit Everyone Deny guard ACEs (keeping any Allow ACEs untouched).
+    ClearGuardDeniesOnly,
+    /// Ensure explicit Everyone Deny with specified ACE flags and mask (removing stale Allow).
+    SetDeny { flags: ACE_FLAGS, mask: u32 },
     /// Ensure explicit Everyone Allow FILE_EXECUTE with flags = 0 (removing any explicit Deny).
     SetAllow,
 }
@@ -310,8 +371,10 @@ fn rewrite_guard_aces(path: &Path, update: GuardAceUpdate) -> Result<(), String>
             continue;
         }
 
-        // Skip our own explicit guard ACEs; they will be re-inserted cleanly if requested.
-        if unsafe { is_guard_deny_ace(header_ptr, everyone_sid) || is_guard_allow_ace(header_ptr, everyone_sid) } {
+        // Skip our own explicit guard ACEs as requested by the update mode.
+        let is_deny = unsafe { is_guard_deny_ace(header_ptr, everyone_sid) };
+        let is_allow = unsafe { is_guard_allow_ace(header_ptr, everyone_sid) };
+        if is_deny || (is_allow && !matches!(update, GuardAceUpdate::ClearGuardDeniesOnly)) {
             continue;
         }
 
@@ -331,7 +394,7 @@ fn rewrite_guard_aces(path: &Path, update: GuardAceUpdate) -> Result<(), String>
 
     let sid_len = unsafe { GetLengthSid(everyone_sid) as usize };
     let new_guard_ace_size = match update {
-        GuardAceUpdate::ClearAllGuardAces => 0,
+        GuardAceUpdate::ClearAllGuardAces | GuardAceUpdate::ClearGuardDeniesOnly => 0,
         GuardAceUpdate::SetDeny { .. } => size_of::<ACCESS_DENIED_ACE>() - size_of::<u32>() + sid_len,
         GuardAceUpdate::SetAllow => size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid_len,
     };
@@ -356,9 +419,9 @@ fn rewrite_guard_aces(path: &Path, update: GuardAceUpdate) -> Result<(), String>
             .map_err(|e| format!("InitializeAcl failed: {}", e))?;
     }
 
-    if let GuardAceUpdate::SetDeny { flags } = update {
+    if let GuardAceUpdate::SetDeny { flags, mask } = update {
         unsafe {
-            AddAccessDeniedAceEx(new_acl_ptr, acl_rev, flags, FILE_EXECUTE.0, everyone_sid)
+            AddAccessDeniedAceEx(new_acl_ptr, acl_rev, flags, mask, everyone_sid)
                 .map_err(|e| format!("AddAccessDeniedAceEx failed: {}", e))?;
         }
     }
@@ -457,9 +520,11 @@ struct DaclInspection {
     has_effective_dir_inherit_deny: bool,
     effective_dir_inherit_blocked: bool,
     has_explicit_file_deny: bool,
+    has_explicit_file_read_deny: bool,
     has_explicit_file_allow: bool,
     has_inherited_deny: bool,
     effective_blocked: bool,
+    effective_read_blocked: bool,
 }
 
 fn inspect_dacl(path: &Path) -> Result<DaclInspection, String> {
@@ -506,6 +571,8 @@ fn inspect_dacl(path: &Path) -> Result<DaclInspection, String> {
 
     let mut decided = false;
     let mut effective_blocked = false;
+    let mut decided_read = false;
+    let mut effective_read_blocked = false;
     let mut decided_dir_inherit = false;
     let mut effective_dir_inherit_blocked = false;
 
@@ -527,7 +594,9 @@ fn inspect_dacl(path: &Path) -> Result<DaclInspection, String> {
         let Some(mask) = (unsafe { ace_mask(header_ptr) }) else {
             continue;
         };
-        if (mask & FILE_EXECUTE.0) == 0 {
+        let touches_exec = (mask & FILE_EXECUTE.0) != 0;
+        let touches_read = (mask & FILE_READ_DATA.0) != 0;
+        if !touches_exec && !touches_read {
             continue;
         }
         let is_everyone = unsafe { is_everyone_sid(sid, everyone_sid) };
@@ -536,49 +605,74 @@ fn inspect_dacl(path: &Path) -> Result<DaclInspection, String> {
             if !is_everyone {
                 continue;
             }
-            if (flags & OBJECT_INHERIT_ACE.0) != 0
-                && (flags & INHERIT_ONLY_ACE.0) != 0
-                && (flags & windows::Win32::Security::CONTAINER_INHERIT_ACE.0) == 0
-                && mask == FILE_EXECUTE.0
-            {
-                info.has_effective_dir_inherit_deny = true;
-                if !is_inherited {
-                    info.has_explicit_dir_inherit_deny = true;
+            if touches_exec {
+                if (flags & OBJECT_INHERIT_ACE.0) != 0
+                    && (flags & INHERIT_ONLY_ACE.0) != 0
+                    && (flags & windows::Win32::Security::CONTAINER_INHERIT_ACE.0) == 0
+                    && mask == FILE_EXECUTE.0
+                {
+                    info.has_effective_dir_inherit_deny = true;
+                    if !is_inherited {
+                        info.has_explicit_dir_inherit_deny = true;
+                    }
+                    if !decided_dir_inherit {
+                        decided_dir_inherit = true;
+                        effective_dir_inherit_blocked = true;
+                    }
                 }
-                if !decided_dir_inherit {
-                    decided_dir_inherit = true;
-                    effective_dir_inherit_blocked = true;
+                if !is_inherited
+                    && !is_inherit_only
+                    && (mask & !GUARD_FILE_BLOCK_MASK) == 0
+                {
+                    info.has_explicit_file_deny = true;
+                }
+                if is_inherited && !is_inherit_only {
+                    info.has_inherited_deny = true;
+                }
+                if !is_inherit_only && !decided {
+                    decided = true;
+                    effective_blocked = true;
                 }
             }
-            if !is_inherited && !is_inherit_only && mask == FILE_EXECUTE.0 {
-                info.has_explicit_file_deny = true;
-            }
-            if is_inherited && !is_inherit_only {
-                info.has_inherited_deny = true;
-            }
-            if !is_inherit_only && !decided {
-                decided = true;
-                effective_blocked = true;
+            if touches_read && !is_inherit_only {
+                if !is_inherited && (mask & !GUARD_FILE_BLOCK_MASK) == 0 {
+                    info.has_explicit_file_read_deny = true;
+                }
+                if !decided_read {
+                    decided_read = true;
+                    effective_read_blocked = true;
+                }
             }
         } else if is_allowed_ace_type(header.AceType) {
-            if is_everyone && !is_inherited && !is_inherit_only && mask == FILE_EXECUTE.0 {
-                info.has_explicit_file_allow = true;
+            if touches_exec {
+                if is_everyone
+                    && !is_inherited
+                    && !is_inherit_only
+                    && (mask & !GUARD_FILE_BLOCK_MASK) == 0
+                {
+                    info.has_explicit_file_allow = true;
+                }
+                // Any Allow FILE_EXECUTE (even for a non-Everyone SID such as CurrentUser or
+                // Administrators) encountered before Everyone Deny overrides inherited/lower-order
+                // Deny in Windows AccessCheck, so we must mark effective_blocked = false for self-heal.
+                if !is_inherit_only && !decided {
+                    decided = true;
+                    effective_blocked = false;
+                }
+                if (flags & OBJECT_INHERIT_ACE.0) != 0 && !decided_dir_inherit {
+                    decided_dir_inherit = true;
+                    effective_dir_inherit_blocked = false;
+                }
             }
-            // Any Allow FILE_EXECUTE (even for a non-Everyone SID such as CurrentUser or
-            // Administrators) encountered before Everyone Deny overrides inherited/lower-order
-            // Deny in Windows AccessCheck, so we must mark effective_blocked = false for self-heal.
-            if !is_inherit_only && !decided {
-                decided = true;
-                effective_blocked = false;
-            }
-            if (flags & OBJECT_INHERIT_ACE.0) != 0 && !decided_dir_inherit {
-                decided_dir_inherit = true;
-                effective_dir_inherit_blocked = false;
+            if touches_read && !is_inherit_only && !decided_read {
+                decided_read = true;
+                effective_read_blocked = false;
             }
         }
     }
 
     info.effective_blocked = effective_blocked;
+    info.effective_read_blocked = effective_read_blocked;
     info.effective_dir_inherit_blocked = effective_dir_inherit_blocked;
     Ok(info)
 }
@@ -607,6 +701,7 @@ pub fn apply_dir_inherit_block(dir: &Path) -> Result<(), String> {
         dir,
         GuardAceUpdate::SetDeny {
             flags: OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE,
+            mask: FILE_EXECUTE.0,
         },
     )
 }
@@ -619,6 +714,7 @@ pub fn remove_dir_inherit_block(dir: &Path) -> Result<(), String> {
     if let Ok(insp) = inspect_dacl(dir)
         && !insp.has_explicit_dir_inherit_deny
         && !insp.has_explicit_file_deny
+        && !insp.has_explicit_file_read_deny
         && !insp.has_explicit_file_allow
     {
         return Ok(());
@@ -644,34 +740,92 @@ pub fn has_effective_dir_inherit_block(dir: &Path) -> Result<bool, String> {
         && !insp.has_explicit_file_allow)
 }
 
-/// Single-file precise mode: applies an explicit `Everyone Deny FILE_EXECUTE (0x0020)` ACE
-/// on `path` and removes any explicit `Everyone Allow FILE_EXECUTE` ACE.
-pub fn apply_file_block(path: &Path) -> Result<(), String> {
+/// Single-file mode: applies an explicit `Everyone Deny FILE_EXECUTE (0x0020)` (and optionally
+/// `FILE_READ_DATA` `0x0001`, combined `0x0021`) on an individual detected executable/script file.
+/// Strictly refuses to run on directories.
+pub fn deny_file_exec_and_read(path: &Path, deny_read: bool) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("File does not exist: {}", path.display()));
     }
-    if let Ok(insp) = inspect_dacl(path)
-        && insp.has_explicit_file_deny
-        && insp.effective_blocked
-        && !insp.has_explicit_file_allow
-    {
-        return Ok(());
+    if path.is_dir() {
+        return Err(format!(
+            "Refusing to apply file-level read/execute deny onto directory: {}",
+            path.display()
+        ));
     }
+    if let Ok(insp) = inspect_dacl(path) {
+        let exec_ok = insp.has_explicit_file_deny && insp.effective_blocked;
+        let read_ok = if deny_read {
+            insp.has_explicit_file_read_deny && insp.effective_read_blocked
+        } else {
+            !insp.has_explicit_file_read_deny
+        };
+        if exec_ok && read_ok && !insp.has_explicit_file_allow {
+            return Ok(());
+        }
+    }
+    let mask = if deny_read {
+        FILE_EXECUTE.0 | FILE_READ_DATA.0
+    } else {
+        FILE_EXECUTE.0
+    };
     rewrite_guard_aces(
         path,
         GuardAceUpdate::SetDeny {
             flags: ACE_FLAGS(0),
+            mask,
         },
     )
 }
 
-/// Ensures `path` is effectively blocked by NTFS `Deny FILE_EXECUTE`:
-/// - If `prefer_inherited` is `true` and the file already inherits `Deny FILE_EXECUTE`
-///   without an explicit `Allow FILE_EXECUTE` override, does not add redundant explicit ACEs.
-/// - Otherwise (e.g., `prefer_inherited == false`, same-volume `MoveFile` skipped inheritance,
-///   protected subdir DACL, or stale explicit `Allow FILE_EXECUTE`), applies explicit `Deny FILE_EXECUTE`.
-pub fn ensure_file_blocked(path: &Path, prefer_inherited: bool) -> Result<AclBlockOutcome, String> {
+/// Applies an explicit `Everyone Deny FILE_EXECUTE (0x0020)` ACE on `path` without `FILE_READ_DATA`.
+pub fn deny_file_exec(path: &Path) -> Result<(), String> {
+    deny_file_exec_and_read(path, false)
+}
+
+/// Single-file precise mode: applies an explicit `Everyone Deny FILE_EXECUTE (0x0020)` ACE
+/// on `path` and removes any explicit `Everyone Allow FILE_EXECUTE` ACE.
+pub fn apply_file_block(path: &Path) -> Result<(), String> {
+    deny_file_exec_and_read(path, false)
+}
+
+/// Ensures `path` is effectively blocked by NTFS `Deny FILE_EXECUTE` (and `Deny FILE_READ_DATA`
+/// when `deny_read` is `true`).
+pub fn ensure_file_blocked_with_read(
+    path: &Path,
+    prefer_inherited: bool,
+    deny_read: bool,
+) -> Result<AclBlockOutcome, String> {
+    if path.is_dir() {
+        return Err(format!(
+            "Refusing to apply file block ACL onto directory: {}",
+            path.display()
+        ));
+    }
     let insp = inspect_dacl(path)?;
+    if deny_read {
+        if insp.effective_blocked
+            && insp.has_explicit_file_deny
+            && insp.effective_read_blocked
+            && insp.has_explicit_file_read_deny
+            && !insp.has_explicit_file_allow
+        {
+            return Ok(AclBlockOutcome::AlreadyBlockedExplicitly);
+        }
+        deny_file_exec_and_read(path, true)?;
+        return Ok(AclBlockOutcome::AppliedExplicitBlock);
+    }
+
+    // `deny_read == false`: if stale FILE_READ_DATA Deny exists, remove or downgrade to exec-only
+    if insp.has_explicit_file_read_deny {
+        if prefer_inherited && insp.has_inherited_deny && !insp.has_explicit_file_allow {
+            remove_file_deny(path)?;
+            return Ok(AclBlockOutcome::AlreadyBlockedByInheritance);
+        }
+        deny_file_exec_and_read(path, false)?;
+        return Ok(AclBlockOutcome::AppliedExplicitBlock);
+    }
+
     if insp.effective_blocked {
         if insp.has_explicit_file_deny && !insp.has_explicit_file_allow {
             return Ok(AclBlockOutcome::AlreadyBlockedExplicitly);
@@ -680,8 +834,30 @@ pub fn ensure_file_blocked(path: &Path, prefer_inherited: bool) -> Result<AclBlo
             return Ok(AclBlockOutcome::AlreadyBlockedByInheritance);
         }
     }
-    apply_file_block(path)?;
+    deny_file_exec_and_read(path, false)?;
     Ok(AclBlockOutcome::AppliedExplicitBlock)
+}
+
+/// Ensures `path` is effectively blocked by NTFS `Deny FILE_EXECUTE` (compatibility wrapper).
+pub fn ensure_file_blocked(path: &Path, prefer_inherited: bool) -> Result<AclBlockOutcome, String> {
+    ensure_file_blocked_with_read(path, prefer_inherited, false)
+}
+
+/// Removes explicit guard Deny ACEs (`FILE_EXECUTE` and/or `FILE_READ_DATA`) and clears ReadOnly
+/// on `path` without touching unrelated permissions.
+pub fn remove_file_deny(path: &Path) -> Result<(), String> {
+    clear_readonly_attr_if_present(path)?;
+    match rewrite_guard_aces(path, GuardAceUpdate::ClearGuardDeniesOnly) {
+        Ok(()) => Ok(()),
+        Err(msg) if msg.contains("Win32 error 2") || msg.contains("Win32 error 3") => Ok(()),
+        Err(msg) => Err(msg),
+    }
+}
+
+/// Alias for `apply_file_allow(path)`: removes explicit `Deny FILE_EXECUTE | FILE_READ_DATA` ACEs
+/// and writes explicit `Everyone Allow FILE_EXECUTE`.
+pub fn allow_file_exec(path: &Path) -> Result<(), String> {
+    apply_file_allow(path)
 }
 
 /// Whitelist allow mode: removes any explicit `Everyone Deny FILE_EXECUTE` ACE and inserts
@@ -721,9 +897,12 @@ pub fn is_file_execute_blocked(path: &Path) -> Result<bool, String> {
     Ok(inspect_dacl(path)?.effective_blocked)
 }
 
-/// Clears protective `FILE_ATTRIBUTE_READONLY` and removes explicit guard `Deny`/`Allow FILE_EXECUTE`
-/// ACEs on `path` so deletion or quarantine moves will not fail with `Access Denied`.
-pub fn clear_file_block_acl(path: &Path) -> Result<(), String> {
+/// Returns `true` if `path`'s effective DACL denies `FILE_READ_DATA` (`0x0001`) for `Everyone`.
+pub fn is_file_read_blocked(path: &Path) -> Result<bool, String> {
+    Ok(inspect_dacl(path)?.effective_read_blocked)
+}
+
+fn clear_readonly_attr_if_present(path: &Path) -> Result<(), String> {
     let wide = to_win32_wide(path);
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -748,7 +927,14 @@ pub fn clear_file_block_acl(path: &Path) -> Result<(), String> {
             })?;
         }
     }
+    Ok(())
+}
 
+/// Clears protective `FILE_ATTRIBUTE_READONLY` and removes explicit guard `Deny`/`Allow`
+/// (`FILE_EXECUTE` / `FILE_READ_DATA`) ACEs on `path` so deletion or quarantine moves will not
+/// fail with `Access Denied`.
+pub fn clear_file_block_acl(path: &Path) -> Result<(), String> {
+    clear_readonly_attr_if_present(path)?;
     match rewrite_guard_aces(path, GuardAceUpdate::ClearAllGuardAces) {
         Ok(()) => Ok(()),
         Err(msg)
@@ -779,7 +965,9 @@ pub fn restore_dir_and_children_acl(dir: &Path) -> Result<usize, String> {
                     if p.is_dir() {
                         stack.push(p);
                     } else if let Ok(insp) = inspect_dacl(&p)
-                        && (insp.has_explicit_file_deny || insp.has_explicit_file_allow)
+                        && (insp.has_explicit_file_deny
+                            || insp.has_explicit_file_read_deny
+                            || insp.has_explicit_file_allow)
                         && rewrite_guard_aces(&p, GuardAceUpdate::ClearAllGuardAces).is_ok()
                     {
                         cleared += 1;
@@ -787,7 +975,9 @@ pub fn restore_dir_and_children_acl(dir: &Path) -> Result<usize, String> {
                 }
             }
         } else if let Ok(insp) = inspect_dacl(&current)
-            && (insp.has_explicit_file_deny || insp.has_explicit_file_allow)
+            && (insp.has_explicit_file_deny
+                || insp.has_explicit_file_read_deny
+                || insp.has_explicit_file_allow)
             && rewrite_guard_aces(&current, GuardAceUpdate::ClearAllGuardAces).is_ok()
         {
             cleared += 1;
@@ -947,6 +1137,92 @@ mod tests {
         if sys_exe.exists() {
             assert!(Command::new(&target).output().is_err());
         }
+
+        restore_dir_and_children_acl(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_backup_privilege_graceful_and_file_read_lock_and_allow() {
+        // Must never panic in non-elevated test runners.
+        let _ = enable_backup_restore_privileges();
+        let _ = is_backup_privilege_enabled();
+
+        let root = make_temp_sandbox("read_lock");
+        let sub = root.join("wp_read");
+        fs::create_dir_all(&sub).unwrap();
+        apply_dir_inherit_block(&root).unwrap();
+
+        // Directory must NEVER accept file read lock
+        assert!(deny_file_exec_and_read(&sub, true).is_err());
+
+        // Normal wallpaper assets stay readable and untouched
+        let asset = sub.join("preview.jpg");
+        fs::write(&asset, b"\xFF\xD8\xFF\xE0wallpaper").unwrap();
+        assert_eq!(fs::read(&asset).unwrap(), b"\xFF\xD8\xFF\xE0wallpaper");
+
+        let target = sub.join("tool.exe");
+        let sys_exe = Path::new(r"C:\Windows\System32\whoami.exe");
+        if sys_exe.exists() {
+            fs::copy(sys_exe, &target).unwrap();
+        } else {
+            fs::write(&target, b"MZ\x90\x00").unwrap();
+        }
+
+        deny_file_exec_and_read(&target, true).unwrap();
+        assert!(is_file_execute_blocked(&target).unwrap());
+        assert!(is_file_read_blocked(&target).unwrap());
+        // Standard read without FILE_FLAG_BACKUP_SEMANTICS must fail with PermissionDenied
+        assert!(fs::read(&target).is_err());
+        // Sibling asset must stay readable
+        assert_eq!(fs::read(&asset).unwrap(), b"\xFF\xD8\xFF\xE0wallpaper");
+
+        // Verify explicit Everyone Deny ahead of explicit User Allow stays un-bypassable via icacls /grant :R
+        let grant_arg = match std::env::var("USERNAME") {
+            Ok(u) if !u.trim().is_empty() => format!("{}:R", u.trim()),
+            _ => "*S-1-5-32-545:R".to_string(),
+        };
+        let grant_status = Command::new("icacls")
+            .arg(&target)
+            .args(["/grant", &grant_arg])
+            .status()
+            .expect("icacls /grant :R");
+        assert!(grant_status.success());
+        assert!(is_file_read_blocked(&target).unwrap());
+        assert!(fs::read(&target).is_err());
+
+        // Attacker removes explicit Everyone Deny (falling back to dir-inherited FILE_EXECUTE only)
+        let rem_status = Command::new("icacls")
+            .arg(&target)
+            .args(["/remove:d", "*S-1-1-0"])
+            .status()
+            .expect("icacls /remove:d *S-1-1-0");
+        assert!(rem_status.success());
+        assert!(is_file_execute_blocked(&target).unwrap());
+        assert!(
+            !is_file_read_blocked(&target).unwrap(),
+            "removing explicit Deny FILE_READ_DATA must be detected even while FILE_EXECUTE remains blocked"
+        );
+        assert!(fs::read(&target).is_ok());
+
+        // Self-heal re-applies Everyone Deny (FILE_EXECUTE | FILE_READ_DATA) at index 0
+        deny_file_exec_and_read(&target, true).unwrap();
+        assert!(is_file_execute_blocked(&target).unwrap());
+        assert!(is_file_read_blocked(&target).unwrap());
+        assert!(fs::read(&target).is_err());
+
+        // Whitelist allow cleanly strips FILE_READ_DATA + FILE_EXECUTE Deny
+        allow_file_exec(&target).unwrap();
+        assert!(!is_file_execute_blocked(&target).unwrap());
+        assert!(!is_file_read_blocked(&target).unwrap());
+        assert!(fs::read(&target).is_ok());
+        if sys_exe.exists() {
+            assert!(Command::new(&target).output().unwrap().status.success());
+        }
+
+        // Re-lock and verify Steam-style deletion still succeeds (DELETE right never denied)
+        deny_file_exec_and_read(&target, true).unwrap();
+        assert!(fs::remove_file(&target).is_ok());
 
         restore_dir_and_children_acl(&root).unwrap();
         let _ = fs::remove_dir_all(&root);

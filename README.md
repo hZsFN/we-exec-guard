@@ -3,7 +3,7 @@
 # Wallpaper Engine 可执行文件探测 (WE-Exec-Guard)
 
 [![Powered by 哈基米](https://img.shields.io/badge/Powered%20by-%E5%93%88%E5%9F%BA%E7%B1%B3-ff69b4?style=for-the-badge)](https://github.com/hZsFN/we-exec-guard)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-1e88e5?style=for-the-badge)](https://github.com/hZsFN/we-exec-guard/releases)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-1e88e5?style=for-the-badge)](https://github.com/hZsFN/we-exec-guard/releases)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d6?style=for-the-badge&logo=windows)](https://github.com/hZsFN/we-exec-guard)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
@@ -36,17 +36,32 @@
   - **零误报设计**：默认放行 Web 壁纸正常前端资源（`.js`、`.html`、`.css`、`.json`、图片、音视频及 `.pkg` 资源包），仅当其实际载荷为 PE 二进制时告警。
 - **元数据提取**：流式计算 **SHA-256** 哈希，并调用 `WinVerifyTrust`（含 Windows Security Catalog `.cat` 回退与签名者名称提取）识别 **已签名 / 未签名 / 签名无效** 状态。
 
-### 3. 双层无驱动原生实时拦截（管理员级对抗加固）
-1. **第一层：NTFS `Deny FILE_EXECUTE (0x0020)` 事前内核级阻断**
-   - **目录继承模式（默认开启）**：在监控根目录写入 `Everyone` 的 `Deny FILE_EXECUTE`，标记 `OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE`（**不包含 `CONTAINER_INHERIT_ACE`**），在 `CreateProcess` / `LoadLibrary` 映射镜像前由 Windows 内核直接返回 `ERROR_ACCESS_DENIED`（零时间窗口、开机桌面加载前即有效），同时完全不影响子目录打开、壁纸图片/视频读取及 Steam 更新/退订；
-   - **单文件精准模式 & 显式放行**：支持切换单文件模式；对用户确认信任的文件写入显式 `Allow FILE_EXECUTE` 放行并记录「路径 + SHA-256」，若日后更新或被篡改导致哈希变化，自动失效白名单并重新上锁告警。
-2. **第二层：ETW `Microsoft-Windows-Kernel-Process` 事中实时拦截**
-   - 启动防护时自动启用 `SeDebugPrivilege`（非提权环境优雅降级），实时订阅内核进程创建事件（配合启动进程快照与低开销轮询兜底）；
-   - 读取进程完整镜像路径及 PEB `CommandLine`、`CurrentDirectory`，拦截目录内直接运行及脚本/代理宿主（`cmd.exe`、`powershell.exe`、`pwsh.exe`、`wscript.exe`、`cscript.exe`、`mshta.exe`、`msiexec.exe`、`rundll32.exe`、`regsvr32.exe`、`forfiles.exe`、`certutil.exe`、`python.exe` 等）调用；
-   - 抗混淆解析：规范化 `/`、`..`、8.3 短路径、`\\?\` / `\??\` / `\\.\` / `file:///`、PEB CWD 相对执行、内联 `cd` / `pushd` / `Set-Location`、`PATHEXT` 省略后缀、`^` / `` ` `` 字符转义、PowerShell `-EncodedCommand` 与 `::$DATA` NTFS 备用数据流。
+### 3. 双层无驱动原生实时拦截（v1.1.0 对抗加固）
+1. **第一层：NTFS `Deny FILE_EXECUTE | FILE_READ_DATA` 事前内核级阻断与防外拷**
+   - **目录继承模式（默认开启）**：在监控根目录写入 `Everyone` 的 `Deny FILE_EXECUTE (0x0020)`，标记 `OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE`（**不包含 `CONTAINER_INHERIT_ACE`**），在 `CreateProcess` / `LoadLibrary` 映射镜像前由 Windows 内核直接返回 `ERROR_ACCESS_DENIED`（零时间窗口、开机桌面加载前即有效），同时完全不影响子目录打开、壁纸图片/视频读取及 Steam 更新/退订；
+   - **文件级锁读防外拷（v1.1.0 新增，`deny_read_on_executables`）**：仅对已检出的未放行可执行文件/脚本追加 `Everyone Deny FILE_READ_DATA (0x0001)`，阻断中完整性进程通过 `ReadAllBytes`、`Copy-Item` 等方式将受控载荷读取外拷或作为内存注入数据源；同时保留 `DELETE` / `READ_CONTROL` / `WRITE_DAC`，并通过 `SeBackupPrivilege` + `FILE_FLAG_BACKUP_SEMANTICS` 保障本卫士无障碍扫描、哈希与隔离；
+   - **单文件精准模式 & 显式放行**：支持切换单文件模式；对用户确认信任的文件写入显式 `Allow FILE_EXECUTE` 并清除 `Deny FILE_READ_DATA`，记录「路径 + SHA-256」，若日后更新或被篡改导致哈希变化，自动失效白名单并重新上锁告警。
+2. **第二层：ETW 实时进程、脱管指纹追杀与无驱动 Process Hollowing 拦截**
+   - 启动防护时自动启用 `SeDebugPrivilege`、`SeBackupPrivilege` 与 `SeRestorePrivilege`（非提权环境优雅降级），实时订阅 `Microsoft-Windows-Kernel-Process` 进程创建事件（配合启动进程快照与低开销轮询兜底）；
+   - 读取进程完整镜像路径及 PEB `CommandLine`、`CurrentDirectory`，拦截目录内直接运行、文件外拷命令（`Copy-Item`/`copy`/`xcopy`/`robocopy`/`Move-Item`/`[IO.File]::Copy`/`ReadAllBytes`）及脚本/代理宿主（`cmd.exe`、`powershell.exe`、`pwsh.exe`、`wscript.exe`、`cscript.exe`、`mshta.exe`、`msiexec.exe`、`rundll32.exe`、`regsvr32.exe`、`forfiles.exe`、`certutil.exe`、`python.exe` 等）调用；
+   - **全局脱管指纹追杀（v1.1.0 新增，`hash_chase_enabled`）**：在监控目录外启动新进程时，优先以 `O(1)` 匹配已追踪未放行文件大小与 `SHA-256`；对可写临时路径非系统 PE 进一步校验 PE 头 `(TimeDateStamp, SizeOfImage, AddressOfEntryPoint)` 与节原始数据区 `section_hash`（排除末尾 overlay），彻底拦截「外拷后向尾部追加字节改哈希」绕过（`EscapedCopyBlocked`）；
+   - **无驱动 Process Hollowing 拦截（v1.1.0 新增，`hollowing_guard_enabled`）**：叠加启用 `Microsoft-Windows-Kernel-Audit-API-Calls` 订阅跨进程 `SetThreadContext` 与可疑高权限 `OpenProcess`，结合 `NtQueryInformationProcess(ProcessBasicInformation)` 与 `VirtualQueryEx` 检测宿主进程 `PEB.ImageBaseAddress` 是否被篡改为 `MEM_PRIVATE` 可执行内存区域并立即终结（`ProcessHollowingBlocked`）；
+   - **抗混淆解析与非静默可观测终止（v1.1.0 F-04）**：规范化 `/`、`..`、8.3 短路径、`\\?\` / `\??\` / `\\.\` / `file:///`、PEB CWD 相对执行、内联 `cd` / `pushd` / `Set-Location`、`PATHEXT` 省略后缀、`^` / `` ` `` 转义、PowerShell `-EncodedCommand` 与 `::$DATA`；所有主动终结统一返回特征退出码 **`0xC0000022`（`STATUS_ACCESS_DENIED`）**，并同步写入 `block_log.json`、系统托盘告警及 **Windows Application 事件日志（来源 `WEExecGuard`）**。
 3. **管理员级对抗加固：ACL 防篡改自愈与拆锁命令拦截**
-   - **实时 ACL 自愈**：通过 `ReadDirectoryChangesW (FILE_NOTIFY_CHANGE_SECURITY)` 与 `500ms` 轻量后台巡检监测监控根目录与被锁文件 DACL；一旦外部进程或 Win32 API 剥离 `Deny FILE_EXECUTE` 或注入显式非 `Everyone` `Allow FILE_EXECUTE`，立即自动置顶重锁、写入 `ACL防篡改修复` 日志并发射高危告警气泡；内置自身操作抑制守卫，放行/隔离/删除/暂停防护绝不误触发死循环；
+   - **实时 ACL 自愈**：通过 `ReadDirectoryChangesW (FILE_NOTIFY_CHANGE_SECURITY)` 与 `500ms` 轻量后台巡检监测监控根目录与被锁文件 DACL；一旦外部进程或 Win32 API 剥离 `Deny FILE_EXECUTE`、`Deny FILE_READ_DATA`（`ReadLockHealed`）或注入显式非 `Everyone` `Allow FILE_EXECUTE`，立即自动置顶重锁、写入日志并发射高危告警气泡；内置自身操作抑制守卫，放行/隔离/删除/暂停防护绝不误触发死循环；
    - **拆锁命令拦截**：将 `icacls.exe`、`takeown.exe`、`cacls.exe`、`xcacls.exe`、`subinacl.exe` 及 PowerShell `Set-Acl` / `SetAccessControl` / `Get-Acl | Set-Acl` 管道等权限修改命令纳入监控；仅当目标指向监控目录自身或其内部文件时立即终结并告警，目录外与纯只读 `Get-Acl` 零误报。
+
+### 4. 安全边界与威胁模型
+
+为避免对用户态无驱动方案产生不切实际的安全预期，明确界定本工具的防护边界如下：
+
+- **防护覆盖范围**：
+  - 防护中/低完整性级别进程对监控目录（如创意工坊 `431960`）内可执行文件、伪装后缀 PE、符号链接与脚本的零点击/代理触发执行；
+  - 阻断常规中完整性进程读取受控可执行载荷外拷到临时目录后运行（含末尾追加垃圾字节改变全文件 SHA-256 的变体）；
+  - 拦截跨进程 `NtUnmapViewOfSection` + `VirtualAllocEx(MEM_PRIVATE)` + `SetThreadContext` 典型 Process Hollowing 内存镂空注入。
+- **固有边界（不在用户态无驱动防护范围内）**：
+  - **已持有本机管理员权限（High IL）的攻击者**：可在提权后直接强行结束用户态非 PPL（Protected Process Light）的 `we-exec-guard.exe` 进程再手动拆锁执行——这属于 Windows 用户态防护的固有权限边界，而非规则绕过；如需防管理员强杀，需配合带 EV 签名的内核 ELAM/Minifilter 驱动；
+  - **未受监控进程内的同进程自反射加载 / 纯内存脚本解释**：在无内核驱动与无第三方进程 ACG 注入的前提下，本工具专注于“受监控目录落地可执行体与外拷/跨进程镂空链”，不对所有系统白名单或已运行合法进程实施全量内存行为插桩。
 
 ### 4. 隔离区、安全处置与开机自启
 - **处置能力**：移至回收站（`SHFileOperationW`）、彻底删除（自动清理保护性 ACL 与只读/隐藏属性后安全删除）、隔离至 `%ProgramData%\WEExecGuard\Quarantine\`（改名 `.quar` 并施加 `Deny FILE_EXECUTE`，支持 SHA-256 校验一键无损恢复原路径）；
@@ -69,7 +84,7 @@
 
 ### 方式一：下载安装（推荐）
 前往 [GitHub Releases](https://github.com/hZsFN/we-exec-guard/releases) 下载：
-- **安装版**：`WE-Exec-Guard-1.0.0-setup.exe`（Windows 11 现代向导，支持自定义安装目录、桌面快捷方式与开机自启计划任务，卸载自动清理自启任务）
+- **安装版**：`WE-Exec-Guard-1.1.0-setup.exe`（Windows 11 现代向导，支持自定义安装目录、桌面快捷方式与开机自启计划任务，卸载自动清理自启任务）
 - **便携单文件版**：`we-exec-guard.exe`（免安装，双击提权即用）
 
 ### 命令行参数
@@ -107,7 +122,7 @@ cargo build --release
 
 # 4. （可选）编译 Inno Setup 安装包
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\we-exec-guard.iss"
-# 输出产物: release\WE-Exec-Guard-1.0.0-setup.exe
+# 输出产物: release\WE-Exec-Guard-1.1.0-setup.exe
 ```
 
 ---

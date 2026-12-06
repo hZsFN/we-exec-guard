@@ -23,6 +23,23 @@ pub const IDM_TRAY_TOGGLE_AUTOSTART: u32 = 40004;
 pub const IDM_TRAY_EXIT: u32 = 40005;
 
 pub const TRAY_APP_TITLE: &str = "Wallpaper Engine 可执行文件探测";
+pub const TRAY_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn format_tray_tooltip(
+    realtime_active: bool,
+    watched_dirs: usize,
+    detected_count: usize,
+) -> String {
+    let state = if realtime_active {
+        "防护运行中"
+    } else {
+        "防护已暂停"
+    };
+    format!(
+        "{} v{}\n状态: {} | 目录: {} | 检出: {}",
+        TRAY_APP_TITLE, TRAY_APP_VERSION, state, watched_dirs, detected_count
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -70,7 +87,7 @@ impl TrayIcon {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = self.hicon;
-        copy_utf16_fixed(&mut nid.szTip, TRAY_APP_TITLE);
+        copy_utf16_fixed(&mut nid.szTip, &format!("{} v{}", TRAY_APP_TITLE, TRAY_APP_VERSION));
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         self.added = ok.as_bool();
@@ -92,15 +109,7 @@ impl TrayIcon {
         if !self.added {
             self.ensure_added();
         }
-        let state = if realtime_active {
-            "防护运行中"
-        } else {
-            "防护已暂停"
-        };
-        let tip = format!(
-            "{}\n状态: {} | 目录: {} | 检出: {}",
-            TRAY_APP_TITLE, state, watched_dirs, detected_count
-        );
+        let tip = format_tray_tooltip(realtime_active, watched_dirs, detected_count);
         let mut nid = self.base_nid();
         nid.uFlags = NIF_TIP;
         copy_utf16_fixed(&mut nid.szTip, &tip);
@@ -274,7 +283,15 @@ pub fn copy_utf16_fixed<const N: usize>(dest: &mut [u16; N], text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::copy_utf16_fixed;
+    use super::{TRAY_APP_VERSION, copy_utf16_fixed, format_tray_tooltip};
+
+    #[test]
+    fn test_format_tray_tooltip_v11_fits_sz_tip() {
+        let tip = format_tray_tooltip(true, 2, 19);
+        assert!(tip.contains(&format!("v{}", TRAY_APP_VERSION)));
+        assert!(tip.contains("防护运行中"));
+        assert!(tip.encode_utf16().count() < 128);
+    }
 
     #[test]
     fn test_copy_utf16_fixed_truncation_and_surrogate_safety() {

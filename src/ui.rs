@@ -58,8 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, IUnknown, PCWSTR, PWSTR, w};
 
 use crate::config::{
-    AppConfig, BlockLogEntry, DetectedItem, FileCategory, GuardEvent, ItemStatus, QuarantineRecord,
-    normalize_path_key,
+    AppConfig, BlockAction, BlockLogEntry, DetectedItem, FileCategory, GuardEvent, ItemStatus,
+    QuarantineRecord, normalize_path_key,
 };
 use crate::tray::{IDI_APP_ICON_RES, TrayCommand, TrayIcon, WM_APP_TRAY};
 
@@ -90,8 +90,13 @@ const IDC_CHK_DIR_INHERIT: usize = 1012;
 const IDC_CHK_INCLUDE_DLL: usize = 1013;
 const IDC_CHK_AUTOSTART: usize = 1014;
 const IDC_BTN_SCAN: usize = 1015;
+const IDC_LBL_V11_HEADER: usize = 1016;
+const IDC_CHK_DENY_READ: usize = 1017;
+const IDC_CHK_HASH_CHASE: usize = 1018;
+const IDC_CHK_HOLLOWING: usize = 1019;
 
 const IDC_LIST_ITEMS: usize = 1020;
+const IDC_LBL_V11_STATUS: usize = 1021;
 
 const IDC_BTN_RECYCLE: usize = 1030;
 const IDC_BTN_DELETE: usize = 1031;
@@ -145,6 +150,8 @@ pub trait GuardUiBackend: Send + Sync + 'static {
     fn is_protection_active(&self) -> bool;
     fn is_etw_active(&self) -> bool;
     fn is_se_debug_enabled(&self) -> bool;
+    fn is_backup_privilege_enabled(&self) -> bool;
+    fn is_hollowing_guard_active(&self) -> bool;
     fn is_autostart_enabled(&self) -> std::result::Result<bool, String>;
 
     fn add_watched_dir(&self, dir: &str) -> std::result::Result<bool, String>;
@@ -155,6 +162,9 @@ pub trait GuardUiBackend: Send + Sync + 'static {
     fn set_realtime_protection(&self, enabled: bool) -> std::result::Result<(), String>;
     fn set_dir_inherit_acl(&self, enabled: bool) -> std::result::Result<(), String>;
     fn set_include_dlls(&self, include_dlls: bool) -> std::result::Result<(), String>;
+    fn set_deny_read_on_executables(&self, enabled: bool) -> std::result::Result<(), String>;
+    fn set_hash_chase_enabled(&self, enabled: bool) -> std::result::Result<(), String>;
+    fn set_hollowing_guard_enabled(&self, enabled: bool) -> std::result::Result<(), String>;
     fn set_autostart(&self, enabled: bool) -> std::result::Result<(), String>;
 
     fn recycle_items(&self, paths: &[PathBuf]) -> std::result::Result<usize, String>;
@@ -228,6 +238,11 @@ struct MainControls {
     chk_include_dll: HWND,
     chk_autostart: HWND,
     btn_scan: HWND,
+    lbl_v11_header: HWND,
+    chk_deny_read: HWND,
+    chk_hash_chase: HWND,
+    chk_hollowing: HWND,
+    lbl_v11_status: HWND,
     list_items: HWND,
     btn_recycle: HWND,
     btn_delete: HWND,
@@ -240,7 +255,7 @@ struct MainControls {
 }
 
 impl MainControls {
-    fn all_hwnds(&self) -> [HWND; 20] {
+    fn all_hwnds(&self) -> [HWND; 25] {
         [
             self.lbl_paths,
             self.edit_paths,
@@ -253,6 +268,11 @@ impl MainControls {
             self.chk_include_dll,
             self.chk_autostart,
             self.btn_scan,
+            self.lbl_v11_header,
+            self.chk_deny_read,
+            self.chk_hash_chase,
+            self.chk_hollowing,
+            self.lbl_v11_status,
             self.list_items,
             self.btn_recycle,
             self.btn_delete,
@@ -308,6 +328,13 @@ struct DirMgrWindowState {
 
 type ScanResultSlot = Arc<Mutex<Option<std::result::Result<Vec<DetectedItem>, String>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V11StatusTone {
+    Healthy,
+    Standby,
+    Degraded,
+}
+
 struct MainWindowState {
     hwnd: HWND,
     hinstance: HINSTANCE,
@@ -327,6 +354,7 @@ struct MainWindowState {
     sort_asc: bool,
     scanning: bool,
     realtime_active: bool,
+    v11_status_tone: V11StatusTone,
     autostart_enabled: bool,
     quarantine_hwnd: Option<HWND>,
     log_hwnd: Option<HWND>,
@@ -352,7 +380,10 @@ impl MainWindowState {
         self.font_bold = create_ui_font(self.dpi, 9, true);
         if let Some(ref ctrls) = self.controls {
             for h in ctrls.all_hwnds() {
-                let font = if h == ctrls.lbl_status || h == ctrls.btn_scan {
+                let font = if h == ctrls.lbl_status
+                    || h == ctrls.btn_scan
+                    || h == ctrls.lbl_v11_header
+                {
                     self.font_bold
                 } else {
                     self.font_regular
@@ -430,6 +461,7 @@ pub fn run_gui_with_options(
             sort_asc: true,
             scanning: false,
             realtime_active: false,
+            v11_status_tone: V11StatusTone::Standby,
             autostart_enabled: false,
             quarantine_hwnd: None,
             log_hwnd: None,
@@ -628,7 +660,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_GETMINMAXINFO => {
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             mmi.ptMinTrackSize.x = scale_dpi(880, st.dpi);
-            mmi.ptMinTrackSize.y = scale_dpi(540, st.dpi);
+            mmi.ptMinTrackSize.y = scale_dpi(570, st.dpi);
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -665,6 +697,15 @@ unsafe extern "system" fn main_wnd_proc(
                             COLORREF(0x001B_4EC8) // Deep amber/red (BGR)
                         };
                         SetTextColor(hdc, color);
+                    } else if target == ctrls.lbl_v11_status {
+                        let color = match st.v11_status_tone {
+                            V11StatusTone::Healthy => COLORREF(0x001D_7A1D),
+                            V11StatusTone::Standby => COLORREF(0x006E_4A15),
+                            V11StatusTone::Degraded => COLORREF(0x001B_4EC8),
+                        };
+                        SetTextColor(hdc, color);
+                    } else if target == ctrls.lbl_v11_header {
+                        SetTextColor(hdc, COLORREF(0x007A_4816));
                     }
                     let brush = GetSysColorBrush(COLOR_BTNFACE);
                     return LRESULT(brush.0 as isize);
@@ -908,6 +949,52 @@ unsafe fn create_main_controls(st: &mut MainWindowState) -> std::result::Result<
         IDC_BTN_SCAN,
     )?;
 
+    let lbl_v11_header = create_child(
+        hwnd,
+        hi,
+        "STATIC",
+        &format!("v{} 加固:", env!("CARGO_PKG_VERSION")),
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_CENTERIMAGE_STYLE),
+        WINDOW_EX_STYLE(0),
+        IDC_LBL_V11_HEADER,
+    )?;
+    let chk_deny_read = create_child(
+        hwnd,
+        hi,
+        "BUTTON",
+        "锁读防外拷",
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32),
+        WINDOW_EX_STYLE(0),
+        IDC_CHK_DENY_READ,
+    )?;
+    let chk_hash_chase = create_child(
+        hwnd,
+        hi,
+        "BUTTON",
+        "脱管指纹追杀",
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32),
+        WINDOW_EX_STYLE(0),
+        IDC_CHK_HASH_CHASE,
+    )?;
+    let chk_hollowing = create_child(
+        hwnd,
+        hi,
+        "BUTTON",
+        "内存注入防护",
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32),
+        WINDOW_EX_STYLE(0),
+        IDC_CHK_HOLLOWING,
+    )?;
+    let lbl_v11_status = create_child(
+        hwnd,
+        hi,
+        "STATIC",
+        &format!("WE-Guard v{} | 初始化中...", env!("CARGO_PKG_VERSION")),
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_CENTERIMAGE_STYLE | SS_ENDELLIPSIS_STYLE),
+        WINDOW_EX_STYLE(0),
+        IDC_LBL_V11_STATUS,
+    )?;
+
     let list_items = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1052,6 +1139,11 @@ unsafe fn create_main_controls(st: &mut MainWindowState) -> std::result::Result<
         chk_include_dll,
         chk_autostart,
         btn_scan,
+        lbl_v11_header,
+        chk_deny_read,
+        chk_hash_chase,
+        chk_hollowing,
+        lbl_v11_status,
         list_items,
         btn_recycle,
         btn_delete,
@@ -1064,7 +1156,10 @@ unsafe fn create_main_controls(st: &mut MainWindowState) -> std::result::Result<
     };
 
     for h in ctrls.all_hwnds() {
-        let font = if h == ctrls.lbl_status || h == ctrls.btn_scan {
+        let font = if h == ctrls.lbl_status
+            || h == ctrls.btn_scan
+            || h == ctrls.lbl_v11_header
+        {
             st.font_bold
         } else {
             st.font_regular
@@ -1104,6 +1199,7 @@ unsafe fn layout_main_controls(st: &MainWindowState) {
     let g = scale_dpi(6, dpi);
     let row1_h = scale_dpi(26, dpi);
     let row2_h = scale_dpi(28, dpi);
+    let row3_h = scale_dpi(24, dpi);
     let btn_bot_h = scale_dpi(30, dpi);
 
     // Row 1: Monitored dirs label + edit + 3 buttons
@@ -1144,8 +1240,44 @@ unsafe fn layout_main_controls(st: &MainWindowState) {
     move_ctrl(ctrls.chk_autostart, cx, y2 + scale_dpi(2, dpi), chk_auto_w, row2_h - scale_dpi(4, dpi));
     move_ctrl(ctrls.btn_scan, scan_x, y2, scan_w, row2_h);
 
+    // Row 3: v1.1.0 hardening toggles + runtime guard/privilege indicator
+    let y3 = y2 + row2_h + g;
+    let lbl_v11_w = scale_dpi(78, dpi);
+    let chk_read_w = scale_dpi(96, dpi);
+    let chk_chase_w = scale_dpi(112, dpi);
+    let chk_hol_w = scale_dpi(112, dpi);
+    let mut vx = m;
+    move_ctrl(ctrls.lbl_v11_header, vx, y3, lbl_v11_w, row3_h);
+    vx += lbl_v11_w + g;
+    move_ctrl(
+        ctrls.chk_deny_read,
+        vx,
+        y3 + scale_dpi(1, dpi),
+        chk_read_w,
+        row3_h - scale_dpi(2, dpi),
+    );
+    vx += chk_read_w + g;
+    move_ctrl(
+        ctrls.chk_hash_chase,
+        vx,
+        y3 + scale_dpi(1, dpi),
+        chk_chase_w,
+        row3_h - scale_dpi(2, dpi),
+    );
+    vx += chk_chase_w + g;
+    move_ctrl(
+        ctrls.chk_hollowing,
+        vx,
+        y3 + scale_dpi(1, dpi),
+        chk_hol_w,
+        row3_h - scale_dpi(2, dpi),
+    );
+    vx += chk_hol_w + scale_dpi(12, dpi);
+    let v11_stat_w = (w - m - vx).max(scale_dpi(140, dpi));
+    move_ctrl(ctrls.lbl_v11_status, vx, y3, v11_stat_w, row3_h);
+
     // Bottom action row
-    let bot_y = (h - sb_h - m - btn_bot_h).max(y2 + row2_h + g + scale_dpi(120, dpi));
+    let bot_y = (h - sb_h - m - btn_bot_h).max(y3 + row3_h + g + scale_dpi(120, dpi));
     let bw_recycle = scale_dpi(94, dpi);
     let bw_delete = scale_dpi(84, dpi);
     let bw_quar = scale_dpi(84, dpi);
@@ -1171,15 +1303,15 @@ unsafe fn layout_main_controls(st: &MainWindowState) {
     move_ctrl(ctrls.btn_log_view, log_x, bot_y, bw_log, btn_bot_h);
 
     // Center ListView
-    let lv_y = y2 + row2_h + g;
+    let lv_y = y3 + row3_h + g;
     let lv_h = (bot_y - g - lv_y).max(scale_dpi(100, dpi));
     move_ctrl(ctrls.list_items, m, lv_y, w - m * 2, lv_h);
 
     // Status bar parts
     let parts: [i32; 4] = [
-        (w as f32 * 0.18) as i32,
-        (w as f32 * 0.48) as i32,
-        (w as f32 * 0.68) as i32,
+        (w as f32 * 0.14) as i32,
+        (w as f32 * 0.39) as i32,
+        (w as f32 * 0.54) as i32,
         -1,
     ];
     unsafe {
@@ -1238,19 +1370,39 @@ fn handle_main_command(st: &mut MainWindowState, id: usize) {
         IDC_CHK_DIR_INHERIT => {
             if let Some(ref ctrls) = st.controls {
                 let checked = is_checkbox_checked(ctrls.chk_dir_inherit);
-                if let Err(e) = st.backend.set_dir_inherit_acl(checked) {
-                    show_error_box(st.hwnd, "切换目录继承拦截失败", &e);
-                }
-                sync_from_backend(st);
+                toggle_backend_setting(st, "切换目录继承拦截失败", |b| {
+                    b.set_dir_inherit_acl(checked)
+                });
             }
         }
         IDC_CHK_INCLUDE_DLL => {
             if let Some(ref ctrls) = st.controls {
                 let checked = is_checkbox_checked(ctrls.chk_include_dll);
-                if let Err(e) = st.backend.set_include_dlls(checked) {
-                    show_error_box(st.hwnd, "切换 DLL 过滤失败", &e);
-                }
-                sync_from_backend(st);
+                toggle_backend_setting(st, "切换 DLL 过滤失败", |b| b.set_include_dlls(checked));
+            }
+        }
+        IDC_CHK_DENY_READ => {
+            if let Some(ref ctrls) = st.controls {
+                let checked = is_checkbox_checked(ctrls.chk_deny_read);
+                toggle_backend_setting(st, "切换锁读防外拷失败", |b| {
+                    b.set_deny_read_on_executables(checked)
+                });
+            }
+        }
+        IDC_CHK_HASH_CHASE => {
+            if let Some(ref ctrls) = st.controls {
+                let checked = is_checkbox_checked(ctrls.chk_hash_chase);
+                toggle_backend_setting(st, "切换脱管指纹追杀失败", |b| {
+                    b.set_hash_chase_enabled(checked)
+                });
+            }
+        }
+        IDC_CHK_HOLLOWING => {
+            if let Some(ref ctrls) = st.controls {
+                let checked = is_checkbox_checked(ctrls.chk_hollowing);
+                toggle_backend_setting(st, "切换内存注入防护失败", |b| {
+                    b.set_hollowing_guard_enabled(checked)
+                });
             }
         }
         IDC_CHK_AUTOSTART => {
@@ -1495,6 +1647,16 @@ fn show_list_context_menu(st: &mut MainWindowState, clicked: Option<&DetectedIte
     }
 }
 
+fn toggle_backend_setting<F>(st: &mut MainWindowState, err_title: &str, f: F)
+where
+    F: FnOnce(&dyn GuardUiBackend) -> std::result::Result<(), String>,
+{
+    if let Err(e) = f(st.backend.as_ref()) {
+        show_error_box(st.hwnd, err_title, &e);
+    }
+    sync_from_backend(st);
+}
+
 fn toggle_realtime_protection(st: &mut MainWindowState, enable: bool) {
     if let Err(e) = st.backend.set_realtime_protection(enable) {
         show_error_box(st.hwnd, "切换实时防护失败", &e);
@@ -1585,11 +1747,8 @@ fn handle_engine_events(st: &mut MainWindowState) {
                 if cfg.show_notifications
                     && let Some(ref mut tray) = st.tray
                 {
-                    tray.show_balloon(
-                        "已拦截违规执行企图",
-                        &format!("{} ({})\n{}", entry.process_name, entry.action, entry.target_path),
-                        true,
-                    );
+                    let (title, body) = format_process_blocked_alert(&entry);
+                    tray.show_balloon(&title, &body, true);
                 }
             }
             GuardEvent::AclTampered {
@@ -1641,6 +1800,15 @@ fn sync_from_backend(st: &mut MainWindowState) {
     st.log_count = st.backend.snapshot_block_logs().len();
     st.realtime_active = st.backend.is_protection_active();
     st.autostart_enabled = st.backend.is_autostart_enabled().unwrap_or(false);
+    let hollowing_active = st.backend.is_hollowing_guard_active();
+    let backup_priv = st.backend.is_backup_privilege_enabled();
+    st.v11_status_tone = if !st.realtime_active {
+        V11StatusTone::Standby
+    } else if cfg.hollowing_guard_enabled && !hollowing_active {
+        V11StatusTone::Degraded
+    } else {
+        V11StatusTone::Healthy
+    };
 
     if let Some(ref ctrls) = st.controls {
         let dir_display = if cfg.watched_dirs.is_empty() {
@@ -1659,14 +1827,26 @@ fn sync_from_backend(st: &mut MainWindowState) {
             se_debug,
         );
         set_window_text(ctrls.lbl_status, &status_text);
+
+        let v11_status_text = format_v11_status_label(
+            st.realtime_active,
+            cfg.hollowing_guard_enabled,
+            hollowing_active,
+            backup_priv,
+        );
+        set_window_text(ctrls.lbl_v11_status, &v11_status_text);
         unsafe {
             let _ = InvalidateRect(Some(ctrls.lbl_status), None, true);
+            let _ = InvalidateRect(Some(ctrls.lbl_v11_status), None, true);
         }
 
         set_checkbox_checked(ctrls.chk_realtime, st.realtime_active);
         set_checkbox_checked(ctrls.chk_dir_inherit, cfg.dir_inherit_acl);
         set_checkbox_checked(ctrls.chk_include_dll, cfg.include_dlls);
         set_checkbox_checked(ctrls.chk_autostart, st.autostart_enabled);
+        set_checkbox_checked(ctrls.chk_deny_read, cfg.deny_read_on_executables);
+        set_checkbox_checked(ctrls.chk_hash_chase, cfg.hash_chase_enabled);
+        set_checkbox_checked(ctrls.chk_hollowing, cfg.hollowing_guard_enabled);
     }
 
     refresh_main_listview(st);
@@ -1735,13 +1915,14 @@ fn refresh_main_listview(st: &mut MainWindowState) {
         allowed_cnt
     );
     let part2 = format!("拦截记录: {} 条", st.log_count);
-    let part3 = if st.realtime_active {
-        let etw_tag = if st.backend.is_etw_active() { "ETW" } else { "轮询兜底" };
-        let dbg_tag = if st.backend.is_se_debug_enabled() { " + SeDebug" } else { "" };
-        format!("状态: 实时防护运行中 (ACL + {}{})", etw_tag, dbg_tag)
-    } else {
-        "状态: 实时防护已暂停".to_string()
-    };
+    let part3 = format_status_bar_state(
+        st.realtime_active,
+        st.backend.is_etw_active(),
+        st.backend.is_se_debug_enabled(),
+        st.backend.is_backup_privilege_enabled(),
+        cfg.hollowing_guard_enabled,
+        st.backend.is_hollowing_guard_active(),
+    );
 
     for (idx, txt) in [part0, part1, part2, part3].iter().enumerate() {
         let wide = HSTRING::from(txt.as_str());
@@ -2162,7 +2343,7 @@ fn open_log_window(st: &mut MainWindowState) {
         st.log_hwnd = None;
     }
 
-    let w = scale_dpi(900, st.dpi);
+    let w = scale_dpi(980, st.dpi);
     let h = scale_dpi(500, st.dpi);
     let (x, y) = centered_pos_over(st.hwnd, w, h);
 
@@ -2312,7 +2493,7 @@ unsafe extern "system" fn log_wnd_proc(
                 for (i, (title, w)) in [
                     ("时间", scale_dpi(135, ls.dpi)),
                     ("来源", scale_dpi(90, ls.dpi)),
-                    ("动作", scale_dpi(110, ls.dpi)),
+                    ("动作", scale_dpi(155, ls.dpi)),
                     ("进程 (PID)", scale_dpi(135, ls.dpi)),
                     ("目标路径", scale_dpi(240, ls.dpi)),
                     ("命令行 / 详情", scale_dpi(280, ls.dpi)),
@@ -2441,24 +2622,59 @@ unsafe extern "system" fn log_wnd_proc(
         }
         WM_NOTIFY => {
             let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-            if hdr.hwndFrom == ls.list && hdr.code == NM_DBLCLK {
-                let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
-                if act.iItem >= 0 {
-                    let idx = lv_get_row_lparam(ls.list, act.iItem) as usize;
-                    if let Some(entry) = ls.entries.get(idx) {
-                        let detail = format!(
-                            "时间: {}\n来源: {}\n动作: {}\n进程: {} (PID {})\n目标: {}\n命令行: {}\n详情: {}",
-                            entry.timestamp,
-                            entry.source,
-                            entry.action,
-                            entry.process_name,
-                            entry.pid,
-                            entry.target_path,
-                            entry.command_line,
-                            entry.details
-                        );
-                        show_info_box(hwnd, "拦截日志详情", &detail);
+            if hdr.hwndFrom == ls.list {
+                match hdr.code {
+                    NM_CUSTOMDRAW => {
+                        let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
+                        return match cd.nmcd.dwDrawStage {
+                            CDDS_PREPAINT => LRESULT(CDRF_NOTIFYITEMDRAW as isize),
+                            CDDS_ITEMPREPAINT => {
+                                let idx = cd.nmcd.lItemlParam.0 as usize;
+                                if let Some(entry) = ls.entries.get(idx) {
+                                    match classify_log_row_tone(&entry.action) {
+                                        LogRowTone::CriticalBlock => {
+                                            cd.clrText = COLORREF(0x001B_1BB9);
+                                            cd.clrTextBk = COLORREF(0x00F2_F2FE);
+                                        }
+                                        LogRowTone::SelfHeal => {
+                                            cd.clrText = COLORREF(0x0000_5A9E);
+                                            cd.clrTextBk = COLORREF(0x00EC_F6FF);
+                                        }
+                                        LogRowTone::LockApplied => {
+                                            cd.clrText = COLORREF(0x002B_7A15);
+                                            cd.clrTextBk = COLORREF(0x00F4_FDF0);
+                                        }
+                                        LogRowTone::Normal => {}
+                                    }
+                                }
+                                LRESULT(CDRF_NEWFONT as isize)
+                            }
+                            _ => LRESULT(CDRF_DODEFAULT as isize),
+                        };
                     }
+                    NM_DBLCLK => {
+                        let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                        if act.iItem >= 0 {
+                            let idx = lv_get_row_lparam(ls.list, act.iItem) as usize;
+                            if let Some(entry) = ls.entries.get(idx) {
+                                let action_desc = describe_block_action_label(&entry.action);
+                                let detail = format!(
+                                    "时间: {}\n来源: {}\n动作: {}\n说明: {}\n进程: {} (PID {})\n目标: {}\n命令行: {}\n详情: {}",
+                                    entry.timestamp,
+                                    entry.source,
+                                    entry.action,
+                                    action_desc,
+                                    entry.process_name,
+                                    entry.pid,
+                                    entry.target_path,
+                                    entry.command_line,
+                                    entry.details
+                                );
+                                show_info_box(hwnd, "拦截日志详情", &detail);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -3294,8 +3510,167 @@ pub fn format_protection_status_label(
     }
 }
 
+const ALL_BLOCK_ACTIONS: [BlockAction; 12] = [
+    BlockAction::ProcessTerminated,
+    BlockAction::ScriptHostTerminated,
+    BlockAction::AclTamperCommandBlocked,
+    BlockAction::FileAclBlocked,
+    BlockAction::ReadLockApplied,
+    BlockAction::ReadLockHealed,
+    BlockAction::AclTamperedHealed,
+    BlockAction::WhitelistTamperedRelocked,
+    BlockAction::EscapedCopyBlocked,
+    BlockAction::ProcessHollowingBlocked,
+    BlockAction::Quarantined,
+    BlockAction::Deleted,
+];
+
+fn match_block_action(action: &str) -> Option<BlockAction> {
+    ALL_BLOCK_ACTIONS.iter().copied().find(|a| a.label() == action)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogRowTone {
+    CriticalBlock,
+    SelfHeal,
+    LockApplied,
+    Normal,
+}
+
+pub fn classify_log_row_tone(action: &str) -> LogRowTone {
+    match match_block_action(action) {
+        Some(
+            BlockAction::ProcessTerminated
+            | BlockAction::ScriptHostTerminated
+            | BlockAction::AclTamperCommandBlocked
+            | BlockAction::EscapedCopyBlocked
+            | BlockAction::ProcessHollowingBlocked,
+        ) => LogRowTone::CriticalBlock,
+        Some(
+            BlockAction::ReadLockHealed
+            | BlockAction::AclTamperedHealed
+            | BlockAction::WhitelistTamperedRelocked,
+        ) => LogRowTone::SelfHeal,
+        Some(
+            BlockAction::FileAclBlocked
+            | BlockAction::ReadLockApplied
+            | BlockAction::Quarantined
+            | BlockAction::Deleted,
+        ) => LogRowTone::LockApplied,
+        None => {
+            if action.contains("内存注入") || action.contains("拦截") || action.contains("终止") {
+                LogRowTone::CriticalBlock
+            } else if action.contains("自愈") || action.contains("重锁") || action.contains("修复") {
+                LogRowTone::SelfHeal
+            } else {
+                LogRowTone::Normal
+            }
+        }
+    }
+}
+
+pub fn describe_block_action_label(action: &str) -> &'static str {
+    if let Some(variant) = match_block_action(action) {
+        return variant.description();
+    }
+    if action.contains("内存注入") {
+        return BlockAction::ProcessHollowingBlocked.description();
+    }
+    "安全策略触发并记录拦截事件"
+}
+
+pub fn format_v11_status_label(
+    realtime_active: bool,
+    hollowing_enabled: bool,
+    hollowing_active: bool,
+    backup_privilege_enabled: bool,
+) -> String {
+    let hol_state = if !hollowing_enabled {
+        "已关闭"
+    } else if !realtime_active {
+        "待启用"
+    } else if hollowing_active {
+        "运行中"
+    } else {
+        "受限(待ETW)"
+    };
+    let bak_state = if backup_privilege_enabled {
+        "已启用"
+    } else {
+        "未提权"
+    };
+    format!(
+        "WE-Guard v{} | 内存注入监控: {} | SeBackupPrivilege: {}",
+        env!("CARGO_PKG_VERSION"),
+        hol_state,
+        bak_state
+    )
+}
+
+pub fn format_status_bar_state(
+    realtime_active: bool,
+    etw_active: bool,
+    se_debug_enabled: bool,
+    backup_privilege_enabled: bool,
+    hollowing_enabled: bool,
+    hollowing_active: bool,
+) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    let bak_state = if backup_privilege_enabled { "已提权" } else { "未提权" };
+    if realtime_active {
+        let etw_tag = if etw_active { "ETW" } else { "轮询兜底" };
+        let dbg_tag = if se_debug_enabled { "+SeDebug" } else { "" };
+        let bak_tag = if backup_privilege_enabled { "+SeBackup" } else { "" };
+        let hol_tag = if hollowing_active {
+            "+内存防护"
+        } else if hollowing_enabled {
+            "+内存待ETW"
+        } else {
+            ""
+        };
+        format!(
+            "v{} | 实时防护运行中 (ACL+{}{}{}{})",
+            ver, etw_tag, dbg_tag, bak_tag, hol_tag
+        )
+    } else {
+        let hol_state = if hollowing_enabled { "待启用" } else { "关闭" };
+        format!(
+            "v{} | 实时防护已暂停 (SeBackup:{} | 内存防护:{})",
+            ver, bak_state, hol_state
+        )
+    }
+}
+
+pub fn format_process_blocked_alert(entry: &BlockLogEntry) -> (String, String) {
+    let title = match match_block_action(&entry.action) {
+        Some(BlockAction::EscapedCopyBlocked) => "【高危】已阻断脱管复制执行企图",
+        Some(BlockAction::ProcessHollowingBlocked) => "【高危】已阻断内存注入 / 进程镂空攻击",
+        Some(BlockAction::AclTamperCommandBlocked) => "已阻断 ACL 提权/拆锁命令",
+        Some(BlockAction::WhitelistTamperedRelocked) => "白名单文件哈希变更已重锁",
+        Some(BlockAction::ReadLockHealed) => "文件级锁读被篡改 — 已自动自愈",
+        _ if entry.action.contains("内存注入") => "【高危】已阻断内存注入 / 进程镂空攻击",
+        _ => "已拦截违规执行企图",
+    };
+    let body = if entry.details.trim().is_empty() {
+        format!("{} ({})\n{}", entry.process_name, entry.action, entry.target_path)
+    } else {
+        format!(
+            "{} ({})\n{}\n{}",
+            entry.process_name, entry.action, entry.target_path, entry.details
+        )
+    };
+    (title.to_string(), body)
+}
+
 pub fn format_acl_tampered_alert(path: &Path, restored: bool, details: &str) -> (String, String) {
-    let title = if restored {
+    let is_read_lock = details.contains("FILE_READ_DATA") || details.contains("锁读");
+    let title = if is_read_lock {
+        if restored {
+            "高危告警：文件级锁读 ACL 被篡改（已自动自愈重锁）".to_string()
+        } else {
+            "高危告警：文件级锁读 ACL 被篡改且自愈失败".to_string()
+        }
+    } else if restored {
         "高危告警：ACL 被外部篡改（已自动自愈重锁）".to_string()
     } else {
         "高危告警：防执行 ACL 遭到篡改且自愈失败".to_string()
@@ -3414,5 +3789,71 @@ mod tests {
         let (t2, b2) = format_acl_tampered_alert(p, false, "");
         assert!(t2.contains("自愈失败"));
         assert_eq!(b2, r"C:\Test\431960\evil.exe");
+
+        let (t3, _) = format_acl_tampered_alert(p, true, "FILE_READ_DATA 锁读 ACL 被清空");
+        assert!(t3.contains("锁读"));
+        assert!(t3.contains("已自动自愈重锁"));
+    }
+
+    #[test]
+    fn test_v11_status_and_alerts() {
+        let s1 = format_v11_status_label(true, true, true, true);
+        assert!(s1.contains("1.1.0"));
+        assert!(s1.contains("运行中"));
+        assert!(s1.contains("已启用"));
+
+        let s2 = format_v11_status_label(true, true, false, false);
+        assert!(s2.contains("受限"));
+        assert!(s2.contains("未提权"));
+
+        let bar = format_status_bar_state(true, true, true, true, true, true);
+        assert!(bar.contains("v1.1.0"));
+        assert!(bar.contains("ETW"));
+        assert!(bar.contains("SeDebug"));
+        assert!(bar.contains("SeBackup"));
+        assert!(bar.contains("内存防护"));
+
+        let entry_copy = BlockLogEntry {
+            id: "1".to_string(),
+            timestamp: "2026-12-06 12:00:00".to_string(),
+            source: "ETW".to_string(),
+            action: BlockAction::EscapedCopyBlocked.label().to_string(),
+            process_name: "copy.exe".to_string(),
+            pid: 42,
+            target_path: r"C:\Temp\evil_copy.exe".to_string(),
+            command_line: "evil_copy.exe".to_string(),
+            details: "SHA256 命中".to_string(),
+        };
+        let (tc, bc) = format_process_blocked_alert(&entry_copy);
+        assert!(tc.contains("脱管"));
+        assert!(bc.contains("copy.exe"));
+
+        let entry_hol = BlockLogEntry {
+            action: BlockAction::ProcessHollowingBlocked.label().to_string(),
+            ..entry_copy.clone()
+        };
+        let (th, _) = format_process_blocked_alert(&entry_hol);
+        assert!(th.contains("内存注入"));
+
+        assert_eq!(
+            classify_log_row_tone(BlockAction::EscapedCopyBlocked.label()),
+            LogRowTone::CriticalBlock
+        );
+        assert_eq!(
+            classify_log_row_tone(BlockAction::ReadLockHealed.label()),
+            LogRowTone::SelfHeal
+        );
+        assert_eq!(
+            classify_log_row_tone(BlockAction::ReadLockApplied.label()),
+            LogRowTone::LockApplied
+        );
+        assert_eq!(
+            describe_block_action_label(BlockAction::ReadLockHealed.label()),
+            BlockAction::ReadLockHealed.description()
+        );
+        assert_eq!(
+            describe_block_action_label("内存注入拦截(进程已退出或受限)"),
+            BlockAction::ProcessHollowingBlocked.description()
+        );
     }
 }

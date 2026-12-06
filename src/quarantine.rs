@@ -8,18 +8,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::Local;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, HWND, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-    REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+    SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+    TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    WinWorldSid,
+    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeleteAce, EqualSid, GetAce,
+    GetAclInformation, INHERITED_ACE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, WinWorldSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_SYSTEM, FILE_EXECUTE, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    FILE_ATTRIBUTE_SYSTEM, FILE_EXECUTE, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_DATA,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
 };
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
@@ -31,7 +32,7 @@ use crate::config::{
     QuarantineRecord, ensure_app_dirs, normalize_path_display, now_timestamp_string,
     quarantine_dir, quarantine_manifest_path, write_atomic,
 };
-use crate::scanner::compute_sha256;
+use crate::scanner::{compute_sha256, open_file_for_read};
 
 static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -102,6 +103,7 @@ where
     if let Some(cb) = cleanup {
         cb(path)?;
     }
+    let _ = clear_exec_read_deny_aces(path);
     let _ = clear_readonly_attributes(path);
 
     let norm = normalize_path_display(path);
@@ -149,6 +151,7 @@ where
     if let Some(cb) = cleanup {
         cb(path)?;
     }
+    let _ = clear_exec_read_deny_aces(path);
     clear_readonly_attributes(path)?;
     fs::remove_file(path).map_err(|e| format!("彻底删除文件失败 ({}): {}", path.display(), e))
 }
@@ -217,6 +220,7 @@ where
     if let Some(cb) = cleanup {
         cb(path)?;
     }
+    let _ = clear_exec_read_deny_aces(path);
     let _ = clear_readonly_attributes(path);
 
     let meta = fs::metadata(path).map_err(|e| format!("读取文件元数据失败: {}", e))?;
@@ -303,7 +307,7 @@ pub fn restore_quarantined_file_in(
         fs::create_dir_all(parent).map_err(|e| format!("创建还原目录失败: {}", e))?;
     }
 
-    let _ = revoke_quarantine_deny_execute(&src);
+    let _ = clear_exec_read_deny_aces(&src);
     let _ = clear_readonly_attributes(&src);
     move_file_cross_volume(&src, &dst, &record.sha256)?;
 
@@ -327,7 +331,7 @@ pub fn delete_quarantined_record_in(id: &str, manifest_path: &Path) -> Result<()
     let record = records.remove(idx);
     let src = PathBuf::from(&record.quarantine_path);
     if src.exists() {
-        let _ = revoke_quarantine_deny_execute(&src);
+        let _ = clear_exec_read_deny_aces(&src);
         clear_readonly_attributes(&src)?;
         fs::remove_file(&src).map_err(|e| format!("删除隔离文件失败: {}", e))?;
     }
@@ -339,15 +343,18 @@ fn move_file_cross_volume(src: &Path, dst: &Path, expected_sha256: &str) -> Resu
         verify_moved_hash(dst, expected_sha256)?;
         return Ok(());
     }
-    // Cross-volume fallback (e.g. F:\ -> C:\ProgramData\...)
-    fs::copy(src, dst).map_err(|e| {
-        format!(
-            "跨卷复制文件失败 ({} -> {}): {}",
-            src.display(),
-            dst.display(),
-            e
-        )
-    })?;
+    // Cross-volume fallback (e.g. F:\ -> C:\ProgramData\...); fall back to SeBackupPrivilege read if copy is denied.
+    if let Err(copy_err) = fs::copy(src, dst) {
+        copy_with_backup_read(src, dst).map_err(|backup_err| {
+            format!(
+                "跨卷复制文件失败 ({} -> {}): {} / {}",
+                src.display(),
+                dst.display(),
+                copy_err,
+                backup_err
+            )
+        })?;
+    }
     if let Err(err) = verify_moved_hash(dst, expected_sha256) {
         let _ = fs::remove_file(dst);
         return Err(err);
@@ -356,6 +363,13 @@ fn move_file_cross_volume(src: &Path, dst: &Path, expected_sha256: &str) -> Resu
         let _ = fs::remove_file(dst);
         format!("移除源文件失败 ({}): {}", src.display(), e)
     })?;
+    Ok(())
+}
+
+fn copy_with_backup_read(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = open_file_for_read(src)?;
+    let mut writer = fs::File::create(dst)?;
+    io::copy(&mut reader, &mut writer)?;
     Ok(())
 }
 
@@ -390,14 +404,10 @@ fn everyone_sid_bytes() -> Result<Vec<u8>, String> {
 }
 
 fn apply_quarantine_deny_execute(path: &Path) -> Result<(), String> {
-    modify_file_execute_acl(path, DENY_ACCESS)
+    apply_deny_permissions(path, FILE_EXECUTE.0)
 }
 
-fn revoke_quarantine_deny_execute(path: &Path) -> Result<(), String> {
-    modify_file_execute_acl(path, REVOKE_ACCESS)
-}
-
-fn modify_file_execute_acl(path: &Path, access_mode: ACCESS_MODE) -> Result<(), String> {
+fn apply_deny_permissions(path: &Path, mask: u32) -> Result<(), String> {
     let norm = normalize_path_display(path);
     let path_h = HSTRING::from(&norm);
     let mut sid_buf = everyone_sid_bytes()?;
@@ -421,8 +431,8 @@ fn modify_file_execute_acl(path: &Path, access_mode: ACCESS_MODE) -> Result<(), 
     }
 
     let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_EXECUTE.0,
-        grfAccessMode: access_mode,
+        grfAccessPermissions: mask,
+        grfAccessMode: DENY_ACCESS,
         grfInheritance: NO_INHERITANCE,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
@@ -483,6 +493,117 @@ fn modify_file_execute_acl(path: &Path, access_mode: ACCESS_MODE) -> Result<(), 
     Ok(())
 }
 
+/// Removes explicit `Everyone` `ACCESS_DENIED_ACE` entries covering `FILE_EXECUTE` or
+/// `FILE_READ_DATA` on `path` without touching `Allow` ACEs or inherited entries.
+pub fn clear_exec_read_deny_aces(path: &Path) -> Result<(), String> {
+    const ACCESS_DENIED_ACE_TYPE_U8: u8 = 1;
+
+    let norm = normalize_path_display(path);
+    let path_h = HSTRING::from(&norm);
+    let mut sid_buf = everyone_sid_bytes()?;
+    let everyone_psid = PSID(sid_buf.as_mut_ptr() as *mut c_void);
+
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(path_h.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_dacl),
+            None,
+            &mut sd,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(format!("GetNamedSecurityInfoW 失败: {:?}", err));
+    }
+    if old_dacl.is_null() {
+        if !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+        return Ok(());
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    let got_info = unsafe {
+        GetAclInformation(
+            old_dacl as *const ACL,
+            &mut size_info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    if got_info.is_err() {
+        if !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+        return Err("GetAclInformation 失败".to_string());
+    }
+
+    let target_mask = FILE_EXECUTE.0 | FILE_READ_DATA.0;
+    let mut modified = false;
+    for idx in (0..size_info.AceCount).rev() {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(old_dacl as *const ACL, idx, &mut ace_ptr) }.is_err()
+            || ace_ptr.is_null()
+        {
+            continue;
+        }
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        if header.AceType != ACCESS_DENIED_ACE_TYPE_U8 {
+            continue;
+        }
+        if (header.AceFlags & (INHERITED_ACE.0 as u8)) != 0 {
+            continue;
+        }
+        let denied = unsafe { &*(ace_ptr as *const ACCESS_DENIED_ACE) };
+        if (denied.Mask & target_mask) == 0 {
+            continue;
+        }
+        let ace_sid = PSID((&denied.SidStart as *const u32) as *mut c_void);
+        if unsafe { EqualSid(ace_sid, everyone_psid) }.is_ok()
+            && unsafe { DeleteAce(old_dacl, idx) }.is_ok()
+        {
+            modified = true;
+        }
+    }
+
+    let res = if modified {
+        let set_err = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path_h.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(old_dacl as *const ACL),
+                None,
+            )
+        };
+        if set_err != ERROR_SUCCESS {
+            Err(format!("SetNamedSecurityInfoW(ClearDeny) 失败: {:?}", set_err))
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+
+    if !sd.0.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+    }
+    res
+}
+
 /// Checks if a file has the Windows `FILE_ATTRIBUTE_READONLY` flag set (for diagnostics/tests).
 pub fn is_readonly(path: &Path) -> bool {
     fs::metadata(path)
@@ -536,6 +657,48 @@ mod tests {
 
         permanent_delete(&target).unwrap();
         assert!(!target.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_quarantine_and_delete_read_denied_file() {
+        let base = std::env::temp_dir().join(format!("we_guard_quar_readlock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("workshop");
+        let quar_dir = base.join("quar");
+        let manifest = quar_dir.join("manifest.json");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let target = src_dir.join("locked.exe");
+        let content = b"MZ-read-locked-payload";
+        fs::write(&target, content).unwrap();
+        let orig_hash = compute_sha256(&target).unwrap();
+
+        // Apply Deny (FILE_EXECUTE | FILE_READ_DATA) directly on target
+        apply_deny_permissions(&target, FILE_EXECUTE.0 | FILE_READ_DATA.0).unwrap();
+
+        // Plain std::fs::read should fail with Access Denied
+        assert!(fs::read(&target).is_err());
+
+        // Quarantine without external cleanup closure must still unlock & quarantine cleanly
+        let rec = quarantine_file_in_dir(
+            &target,
+            &quar_dir,
+            &manifest,
+            "100",
+            "Locked WP",
+            &orig_hash,
+            "read-lock test",
+            None::<fn(&Path) -> Result<(), String>>,
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert!(Path::new(&rec.quarantine_path).is_file());
+
+        // Restore must succeed and bytes must match
+        restore_quarantined_file_in(&rec.id, &manifest).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), content);
+
         let _ = fs::remove_dir_all(&base);
     }
 }
